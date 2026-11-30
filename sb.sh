@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.1
+VERSION=2.4.2
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -669,10 +669,40 @@ add_snell() (
  confirm '添加 Snell 入站（将检查配置并重启服务）?' || exit 0
  apply "$w/config.json" && info
 )
+# Display through shared UI on stderr; return only the selected protocol.
+outbound_protocol_menu(){
+ local default=$1 selected i d=1
+ local -a types=(anytls shadowsocks hysteria2 vless snell trojan tuic socks http)
+ for i in "${!types[@]}"; do
+  [[ ${types[i]} != "$default" ]] || d=$((i+1))
+ done
+ # stdout is captured by make_relay. Redirect before ui_clear/ui_color
+ # so interactive terminal detection sees the actual terminal.
+ {
+  ui_menu_title '添加 / 修改出站协议'
+  columns '◆ 常用代理协议|01 AnyTLS|02 Shadowsocks|03 Hysteria2|04 VLESS (REALITY / TLS / WS)|05 Snell' '◆ 扩展代理协议|06 Trojan TLS|07 TUIC v5|08 SOCKS5|09 HTTP'
+  ui_separator
+  columns '00 返回 / 取消' ''
+  ui_separator
+ } >&2
+ while true; do
+  selected=$(ask '出站协议（编号或名称）' "$(printf '%02d' "$d")") || return 1
+  case $selected in 0|00) return 1;; esac
+  if [[ $selected =~ ^[0-9]{1,2}$ ]]; then
+   i=$((10#$selected))
+   if ((i>=1 && i<=9)); then printf '%s' "${types[i-1]}"; return 0; fi
+  else
+   for i in "${types[@]}"; do
+    if [[ $selected == "$i" ]]; then printf '%s' "$i"; return 0; fi
+   done
+  fi
+  err '无效协议编号，请重新选择' || :
+ done
+}
 make_relay(){
  local f=$1 type host p pw sni key method old=${2:-} default=anytls
  [[ -f $old ]] && default=$(jq -r '.type' "$old")
- type=$(choose_existing '出站协议' "$default" $'anytls\nshadowsocks\nhysteria2\nvless\nsnell\ntrojan\ntuic\nsocks\nhttp') || return 1
+ type=$(outbound_protocol_menu "$default") || return 1
  case $type in anytls) p=59007;; shadowsocks) p=18834;; hysteria2) p=21196;; vless) p=443;; snell) p=8443;; trojan|tuic) p=443;; socks) p=1080;; http) p=8080;; *) err '协议错误'; return 1;; esac
  host=$(ask '落地公网域名/IP' "$( [[ -f $old ]] && jq -r '.server' "$old" || echo landing.example.com )") || return 1
  if [[ -f $old && $(jq -r '.type' "$old") == "$type" ]]; then p=$(jq -r '.server_port' "$old"); fi
@@ -1934,11 +1964,13 @@ inbound_add() (
  cp "$C" "$w/base" || exit 1
  ui_menu_title '添加协议入站'
  columns '◆ 常用代理协议|01 Hysteria2|02 AnyTLS|03 VLESS REALITY|04 Shadowsocks 2022|05 Snell' '◆ 扩展代理协议|06 VLESS WS + TLS|07 VLESS TCP + TLS|08 Trojan TLS|09 TUIC v5|10 SOCKS5 / HTTP'
- echo '11 导入原生入站 JSON / 00 返回'
+ ui_separator
+ columns '11 导入原生入站 JSON' '00 返回'
+ ui_separator
  local -a types=(hysteria2 anytls vless shadowsocks snell vless-ws vless-tls trojan tuic mixed json)
  local selected default_choice=2
  for i in "${!types[@]}"; do [[ "${types[i]}" != "${1:-anytls}" ]] || default_choice=$((i+1)); done
- selected=$(ask '协议编号' "$default_choice") || exit 0
+ selected=$(ask '协议编号' "$(printf '%02d' "$default_choice")") || exit 0
  if [[ $selected =~ ^[0-9]{1,2}$ ]]; then
   i=$((10#$selected)); ((i>=1 && i<=11)) || exit 0; type=${types[i-1]}
  else type=$selected; fi
