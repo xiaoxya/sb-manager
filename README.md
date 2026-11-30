@@ -2,7 +2,7 @@
 
 面向 Debian / Ubuntu 的 sing-box 部署、节点管理、智能分流及维护工具。支持单 VPS、双 VPS 和多落地出站架构，不限制服务器所在地区。
 
-**当前版本：v2.3.6** · 目标核心版本：sing-box 1.14.x · Bash / systemd
+**当前版本：v2.3.7** · 目标核心版本：sing-box 1.14.x · Bash / systemd
 
 ## 功能
 
@@ -461,3 +461,7 @@ AnyTLS/HY2 可补充 Base64 SPKI SHA256 公钥指纹；若链接关闭证书验�
 ## v2.3.6 综合流量与连接监控
 
 主菜单 14 和 `sb monitor` 直接打开 16 项监控菜单，支持全部、AnyTLS、Hysteria2、REALITY、Argo、AI、Crypto/Web3、TikTok 日志；1小时、24小时、自定义1–10080分钟目标统计；自动识别 AnyTLS TCP 端口、全部 TCP 连接、网卡字节计数器速率、系统资源和可选辅助工具安装。`sb monitor ai` 等可直接筛选。分类日志是关键词或入站匹配，不是字节统计；网卡速率包含非代理业务。源码复核已完成，未执行 Bash 语法和 VPS 实机测试。
+
+## v2.3.7 Crypto / Web3 预设合并
+
+05 更名为 Crypto / Web3 全部，统一使用 category-cryptocurrency.srs；移除独立 Web3 下载项，旧编号08仍映射至05。保留其他编号，重复选择自动去重，相同单规则集及目标出站的已有规则跳过；下载失败显示实际 URL。不会自动迁移现有规则；尚未全面验证其他预设下载地址、Bash 语法及 VPS 实机运行。
