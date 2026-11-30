@@ -846,6 +846,8 @@ import json,sys,urllib.parse as u,base64,subprocess
 c=json.load(open(sys.argv[1])); h=sys.argv[2]; h=f'[{h}]' if ':' in h and not h.startswith('[') else h
 for i in c['inbounds']:
  t=i['type']; p=i.get('listen_port'); tls=i.get('tls',{}); s=tls.get('server_name','')
+ if i.get('listen') in ('127.0.0.1','::1') and t in ('mixed','socks','http'):
+  print('本地代理：'+i['tag']+' '+str(i['listen'])+':'+str(p)+'（不生成公网链接）'); continue
  if t in ('anytls','hysteria2'):
   for user in i.get('users',[]):
    if user.get('name') in ('hk-relay','relay-client'): continue
@@ -873,6 +875,37 @@ for i in c['inbounds']:
    if user.get('flow'): q['flow']=user['flow']
    name=i.get('tag','vless-reality')+'-'+(user.get('name') or 'client')
    print(f"vless://{u.quote(uuid,safe='')}@{h}:{p}?{u.urlencode(q)}#{u.quote(name,safe='')}")
+ elif t in ('trojan','tuic') or (t=='vless' and tls.get('enabled') and not tls.get('reality',{}).get('enabled')):
+  q={'sni':s,'security':'tls'}
+  try:
+   cert=tls.get('certificate_path')
+   if cert:
+    pem=subprocess.check_output(['openssl','x509','-in',cert,'-pubkey','-noout'],stderr=subprocess.DEVNULL)
+    der=subprocess.check_output(['openssl','pkey','-pubin','-outform','der'],input=pem,stderr=subprocess.DEVNULL)
+    import hashlib
+    q['certificate_public_key_sha256']=base64.b64encode(hashlib.sha256(der).digest()).decode()
+  except (OSError,subprocess.CalledProcessError):
+   print('无法读取证书指纹，跳过链接：'+i['tag'],file=sys.stderr); continue
+  if tls.get('alpn'): q['alpn']=','.join(tls['alpn'])
+  for user in i.get('users',[]):
+   v=dict(q)
+   if t=='vless':
+    auth=u.quote(user['uuid'],safe='')
+    tr=i.get('transport') or {}
+    if tr.get('type','tcp') not in ('tcp','ws'): continue
+    v.update(encryption='none',type=tr.get('type','tcp'))
+    if v['type']=='ws': v['path']=tr.get('path','/')
+    if user.get('flow'): v['flow']=user['flow']
+   elif t=='tuic':
+    auth=u.quote(user['uuid'],safe='')+':'+u.quote(user['password'],safe='')
+    if i.get('congestion_control'): v['congestion_control']=i['congestion_control']
+   else: auth=u.quote(user['password'],safe='')
+   print(f"{t}://{auth}@{h}:{p}?{u.urlencode(v)}#{u.quote(i['tag'],safe='')}")
+ elif t in ('mixed','socks','http'):
+  for user in i.get('users',[]):
+   auth=u.quote(user['username'],safe='')+':'+u.quote(user['password'],safe='')
+   if t in ('mixed','socks'): print(f"socks5://{auth}@{h}:{p}#{u.quote(i['tag'],safe='')}")
+   if t in ('mixed','http'): print(f"http://{auth}@{h}:{p}#{u.quote(i['tag'],safe='')}")
  elif t=='snell':
   version=4 if i.get('version')==5 else i.get('version',6)
   endpoint=h
@@ -1420,7 +1453,7 @@ proxy_import() (
  echo
  printf '%s' "$link" | parse_share_link "$t" > "$w/o" || exit 1
  unset link
- if jq -e '.type=="anytls" or .type=="hysteria2"' "$w/o" >/dev/null; then
+ if jq -e '(.type=="anytls" or .type=="hysteria2" or .type=="trojan" or .type=="tuic" or (.type=="vless" and .tls.reality.enabled!=true))' "$w/o" >/dev/null; then
   pin=$(ask 'TLS SPKI SHA256 Base64（可选，回车保留链接设置）' '') || exit 1
   if [[ -n $pin ]]; then
    [[ $pin =~ ^[A-Za-z0-9+/]{43}=$ ]] || { err '指纹格式不正确'; exit 1; }
