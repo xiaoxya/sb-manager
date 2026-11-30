@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.3.5
+VERSION=2.3.6
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -870,7 +870,114 @@ print("地区仅为标签别名；未验证每个站点的真实公网出口 IP�
 PYSUM
 )
 
-monitor(){ local filter; filter=$(ask '日志筛选（all/ai/crypto/tiktok/anytls/relay-client）' all); case $filter in relay-client|hk-relay) filter="relay-client|hk-relay";; ai) filter='openai|chatgpt|claude|anthropic|gemini|grok|perplexity|aistudio';; crypto) filter='binance|okx|bybit|bitget|metamask|etherscan';; tiktok) filter='tiktok|byteoversea';; all) filter='.';; esac; journalctl -u sing-box -n 0 -f -o cat | grep --line-buffered -Ei "$filter"; }
+# Journal-based request monitoring, not byte accounting.
+monitor_live() (
+ trap 'exit 0' INT
+ trap 'exit 143' TERM
+ local kind=$1 pattern='' tags
+ need journalctl python3 || exit 1
+ case $kind in
+ all) pattern='.';;
+ anytls|hysteria2) pattern="inbound/$kind\\[";;
+ reality|argo)
+  tags=$(jq -ce --arg k "$kind" '[.inbounds[]?|select(.type=="vless" and (if $k=="reality" then .tls.reality.enabled==true else .tag=="argo-vless-in" end))|.tag]' "$C" 2>/dev/null) || { err '无法读取入站配置'; exit 1; }
+  [[ $tags != '[]' ]] || { err '未配置对应入站'; exit 1; }
+  pattern=$(python3 -c 'import json,re,sys; print(r"inbound/vless\[("+ "|".join(re.escape(x) for x in json.loads(sys.argv[1]))+r")\]")' "$tags") || exit 1;;
+ ai) pattern='openai|chatgpt|oaistatic|oaiusercontent|claude|anthropic|gemini|grok|perplexity|aistudio|generativelanguage|x\.ai|poe\.com';;
+ crypto) pattern='binance|okx|bybit|bitget|coinbase|metamask|etherscan|kraken|coingecko|coinmarketcap|web3|infura|alchemy\.com';;
+ tiktok) pattern='tiktok|byteoversea|tiktokcdn|musical\.ly';;
+ relay-client|hk-relay) pattern='relay-client|hk-relay';;
+ *) err '无效日志类别'; exit 1;;
+ esac
+ echo '按 Ctrl+C 返回；仅显示匹配的日志，不代表实际流量字节。'
+ if [[ $kind != all ]]; then echo '提示：域名类别为关键词匹配，可能遗漏或误匹配；协议筛选仅显示对应入站日志。'; fi
+ journalctl -u sing-box.service -n 0 -f -o cat | grep --line-buffered -Ei -- "$pattern"
+)
+monitor_domains(){
+ local mins=$1
+ [[ $mins =~ ^[0-9]{1,5}$ ]] && ((10#$mins>=1 && 10#$mins<=10080)) || { err '时间范围必须为1–10080分钟'; return 1; }
+ echo "最近 $((10#$mins)) 分钟访问目标统计（按入站连接日志计数，不是字节或独立访客）"
+ journalctl -u sing-box.service --since "$((10#$mins)) minutes ago" --no-pager -o cat |
+ python3 -c 'import sys,re,collections,ipaddress
+c=collections.Counter()
+for l in sys.stdin:
+ m=re.search(r"inbound connection to (\S+)",l)
+ if not m: continue
+ s=m.group(1)
+ if s.startswith("[") and "]:" in s: s=s[1:s.index("]")]
+ elif ":" in s and s.rsplit(":",1)[1].isdigit(): s=s.rsplit(":",1)[0]
+ s=s.lower().rstrip(".")
+ if s: c[s]+=1
+for n,v in c.most_common(50): print(f"{v:8d}  {n}")
+print(f"总连接日志：{sum(c.values())}；不同目标：{len(c)}")'
+}
+monitor_tcp() (
+ trap 'exit 0' INT
+ local kind=$1 ports filter='' p
+ need ss watch || exit 1
+ if [[ $kind == anytls ]]; then
+  ports=$(jq -er '[.inbounds[]?|select(.type=="anytls")|.listen_port|select(type=="number" and .>=1 and .<=65535)]|unique|select(length>0)|.[]' "$C" 2>/dev/null) || { err '未配置 AnyTLS 入站'; exit 1; }
+  while IFS= read -r p; do
+   [[ $p =~ ^[0-9]+$ ]] || exit 1
+   [[ -z $filter ]] || filter+=' or '
+   filter+="sport = :$p"
+  done <<< "$ports"
+  echo "AnyTLS TCP 端口：$(tr '\n' ' ' <<< "$ports")"
+  watch -n 1 -- "ss -tinp '( $filter )'"
+ else
+  watch -n 1 -- 'ss -tinp'
+ fi
+)
+monitor_speed() (
+ trap 'exit 0' INT
+ local iface default
+ need ip python3 || exit 1
+ default=$(ip -4 route show default | awk 'NR==1{for(i=1;i<NF;i++)if($i=="dev"){print $(i+1);exit}}')
+ ip -br link
+ iface=$(ask '网卡名称' "${default:-eth0}") || exit 1
+ [[ $iface =~ ^[A-Za-z0-9_.:-]+$ && -r /sys/class/net/$iface/statistics/rx_bytes && -r /sys/class/net/$iface/statistics/tx_bytes ]] || { err '网卡不存在'; exit 1; }
+ echo '网卡总流量（包含非代理业务）；Ctrl+C 返回'
+ python3 -c 'import sys,time,pathlib
+p=pathlib.Path("/sys/class/net")/sys.argv[1]/"statistics"
+def read(): return int((p/"rx_bytes").read_text()),int((p/"tx_bytes").read_text()),time.monotonic()
+a,b,t=read()
+try:
+ while True:
+  time.sleep(1); x,y,z=read(); d=z-t
+  print(f"\r下载 RX: {max(0,x-a)*8/d/1e6:9.3f} Mbps   上传 TX: {max(0,y-b)*8/d/1e6:9.3f} Mbps",end="",flush=True)
+  a,b,t=x,y,z
+except KeyboardInterrupt: print()
+except OSError: print("\n网卡计数读取失败",file=sys.stderr); sys.exit(1)' "$iface"
+)
+monitor_resources() (
+ trap 'exit 0' INT
+ need watch free ps || exit 1
+ watch -n 2 -- 'uptime; free -h; df -h /; ps -C sing-box,cloudflared,fail2ban-server -o pid,%cpu,%mem,rss,etime,comm'
+)
+monitor_tools(){
+ confirm '安装辅助监控工具 iproute2 procps nload htop（不修改代理配置）?' || return 0
+ apt-get install -y iproute2 procps nload htop
+}
+monitor(){
+ local n mins
+ if [[ -n "${1:-}" ]]; then monitor_live "$1"; return; fi
+ while true; do
+  ui_title '流量与连接监控'
+  printf '服务：%s | 时间：%s\n' "$(systemctl is-active sing-box.service 2>/dev/null || :)" "$(date '+%F %T')"
+  if [[ -s $C ]]; then jq -r '"入站："+([.inbounds[]?|"\(.type)[\(.tag)]:\(.listen_port//"-")"]|join(" / "))' "$C" 2>/dev/null || :; fi
+  columns '◆ 实时请求日志|01 全部代理日志|02 AnyTLS 流量|03 Hysteria2 流量|04 REALITY 流量|05 Argo 隧道流量|06 AI 流量|07 Crypto / Web3 流量|08 TikTok 流量' '◆ 连接与统计|09 最近1小时域名统计|10 最近24小时域名统计|11 自定义时间统计|12 AnyTLS TCP 连接|13 全部 TCP 连接|14 网卡实时速率|15 系统资源监控|16 安装辅助监控工具'
+  ui_separator
+  echo '00 返回'
+  read -rp "$(ui_prompt '请选择操作：')" n || return
+  case $n in
+   1|01) monitor_live all;; 2|02) monitor_live anytls;; 3|03) monitor_live hysteria2;; 4|04) monitor_live reality;; 5|05) monitor_live argo;; 6|06) monitor_live ai;; 7|07) monitor_live crypto;; 8|08) monitor_live tiktok;;
+   9|09) monitor_domains 60;; 10) monitor_domains 1440;; 11) mins=$(ask '统计分钟数（1–10080）' 60) && monitor_domains "$mins";;
+   12) monitor_tcp anytls;; 13) monitor_tcp all;; 14) monitor_speed;; 15) monitor_resources;; 16) monitor_tools;; 0|00) return;; *) err '无效选项';;
+  esac
+  read -rp "$(ui_prompt '回车继续...')" _ || return
+ done
+}
+
 restore(){ local f; ls -1d "$B"/* 2>/dev/null; f=$(ask '输入完整备份目录' ''); [[ -f $f/sing-box/config.json ]] || return 1; confirm '恢复 JSON（证书需与备份一致）?' && apply "$f/sing-box/config.json"; }
 change_port(){ local tag p; jq -r '.inbounds[]|"\(.tag) \(.listen_port)"' "$C"; tag=$(ask '入站标签' anytls-in); jq -e --arg t "$tag" 'any(.inbounds[];.tag==$t)' "$C" >/dev/null || return 1; p=$(ask '内部监听端口' ''); port "$p" || return 1; edit --arg t "$tag" --argjson p "$((10#$p))" '(.inbounds[]|select(.tag==$t)|.listen_port)=$p'; }
 ntp(){ case $(virt) in podman|docker|lxc|openvz|container*) echo '容器时间由宿主机管理'; date -u;; *) local existed=0; dpkg-query -W -f='${db:Status-Status}' systemd-timesyncd 2>/dev/null | grep -qx installed && existed=1; apt-get install -y systemd-timesyncd || return 1; if (( ! existed )); then install -d -m 700 /var/lib/sb-manager && touch /var/lib/sb-manager/timesyncd-installed || return 1; fi; systemctl enable --now systemd-timesyncd; timedatectl status;; esac; }
@@ -914,7 +1021,7 @@ legacy_menu(){ while true; do cat <<MENU
 MENU
  local n; read -rp "$(ui_prompt '请选择操作：')" n || return; case $n in 0) return;; *) dispatch "$n";; esac; read -rp '回车继续...' _ || return; done; }
 legacy_dispatch(){ case ${1:-} in
-1|update) install_core;; 2|02|init) init_menu;; init-entry|init-hk) init_role entry;; init-landing|init-tw) init_role landing;; 28|rules) route_manage;; 3|start) systemctl start sing-box;; 4|stop) systemctl stop sing-box;; 5|restart) systemctl restart sing-box;; 6|status) systemctl status sing-box --no-pager -l;; 7|logs) journalctl -u sing-box -n 30 -f -o cat;; 8|info) info;; 9|port) change_port;; 10|change-relay) change_relay;; 11|fix-rules) fix_rules;; 12|relay) relay "${2:-}";; 13) local l; l=$(ask '日志级别' info); edit --arg l "$l" '.log.level=$l';; 14|test) reality_test;; 15) local k; k=$(jq -er '.inbounds[]|select(.tag=="vless-reality-in")|.tls.reality.private_key' "$C") && public_key "$k";; 16) tls_target;; 17) ntp;; 18|diagnose) diagnose;; 19) foreground;; 20|fix-perm) permissions;; 21|backup) backup;; 22|restore) restore;; 23|disk) disk;; 24|clean) clean;; 25) limit_logs;; 26) sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_available_congestion_control net.core.default_qdisc;; 27) local a; a=$(ask 'enable/disable' enable); case $a in enable|disable) systemctl "$a" sing-box;; esac;; 29|test-route) route_test;; 30|monitor) monitor;; 31) local period; period=$(ask '统计时间（1 hour/24 hours）' '1 hour'); journalctl -u sing-box --since "$period ago" -o cat --no-pager | sed -n 's/.*inbound connection to //p' | sort | uniq -c | sort -nr | head -50;; 32) local p; p=$(jq -r '.inbounds[]|select(.tag=="anytls-in")|.listen_port' "$C"); watch -n 1 "ss -tinp 'sport = :$p'";; 33) command -v nload >/dev/null || apt-get install -y nload; nload;; 34|public-address) set_public_address;; install-manager) if [[ $(readlink -f "$0") == /usr/local/bin/sb ]]; then return 0; fi; if [[ -e /usr/local/bin/sb ]]; then confirm "备份并替换旧 sb?" || return 0; cp -a /usr/local/bin/sb "/usr/local/bin/sb.bak.$(date +%s)" || return 1; fi; install -m 755 "$0" /usr/local/bin/sb;; '') menu;; *) err '未知命令';; esac; }
+1|update) install_core;; 2|02|init) init_menu;; init-entry|init-hk) init_role entry;; init-landing|init-tw) init_role landing;; 28|rules) route_manage;; 3|start) systemctl start sing-box;; 4|stop) systemctl stop sing-box;; 5|restart) systemctl restart sing-box;; 6|status) systemctl status sing-box --no-pager -l;; 7|logs) journalctl -u sing-box -n 30 -f -o cat;; 8|info) info;; 9|port) change_port;; 10|change-relay) change_relay;; 11|fix-rules) fix_rules;; 12|relay) relay "${2:-}";; 13) local l; l=$(ask '日志级别' info); edit --arg l "$l" '.log.level=$l';; 14|test) reality_test;; 15) local k; k=$(jq -er '.inbounds[]|select(.tag=="vless-reality-in")|.tls.reality.private_key' "$C") && public_key "$k";; 16) tls_target;; 17) ntp;; 18|diagnose) diagnose;; 19) foreground;; 20|fix-perm) permissions;; 21|backup) backup;; 22|restore) restore;; 23|disk) disk;; 24|clean) clean;; 25) limit_logs;; 26) sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_available_congestion_control net.core.default_qdisc;; 27) local a; a=$(ask 'enable/disable' enable); case $a in enable|disable) systemctl "$a" sing-box;; esac;; 29|test-route) route_test;; 30|monitor) monitor "${2:-}";; 31) local period; period=$(ask '统计时间（1 hour/24 hours）' '1 hour'); journalctl -u sing-box --since "$period ago" -o cat --no-pager | sed -n 's/.*inbound connection to //p' | sort | uniq -c | sort -nr | head -50;; 32) local p; p=$(jq -r '.inbounds[]|select(.tag=="anytls-in")|.listen_port' "$C"); watch -n 1 "ss -tinp 'sport = :$p'";; 33) command -v nload >/dev/null || apt-get install -y nload; nload;; 34|public-address) set_public_address;; install-manager) if [[ $(readlink -f "$0") == /usr/local/bin/sb ]]; then return 0; fi; if [[ -e /usr/local/bin/sb ]]; then confirm "备份并替换旧 sb?" || return 0; cp -a /usr/local/bin/sb "/usr/local/bin/sb.bak.$(date +%s)" || return 1; fi; install -m 755 "$0" /usr/local/bin/sb;; '') menu;; *) err '未知命令';; esac; }
 # v2.2: use screen-cell width rather than byte width for Chinese menus.
 columns(){
  local width color=0; width=$(ui_width); ui_color && color=1
@@ -1471,7 +1578,7 @@ sing-box Manager v$VERSION
   rules                  分流规则管理
   test-route             域名分流测试
   fix-rules              修复规则下载
-  monitor                实时日志筛选
+  monitor [类别]         综合监控菜单，或直接筛选 all/anytls/hysteria2/reality/argo/ai/crypto/tiktok/relay-client
   diagnose               综合诊断
   fix-perm               修复文件权限
   backup | restore       备份 / 恢复配置 JSON
@@ -2510,7 +2617,7 @@ main_choice(){
   11) argo_menu;;
   12) dns_menu;;
   13) group_menu '网络性能优化' '01 网络环境检测|02 BBR 管理' '03 网卡实时速率' env bbr 33;;
-  14) group_menu '流量与连接监控' '01 实时流量监控|02 域名访问统计' '03 AnyTLS 连接监控|04 网卡实时速率' 30 31 32 33;;
+  14) monitor;;
   15) security_menu;;
   16) group_menu '日志管理' '01 实时日志|02 日志级别' '03 限制日志容量' logs 13 25;;
   17) group_menu '系统维护' '01 时间同步|02 系统诊断|03 前台调试' '04 修复权限|05 开机启动' 17 diagnose 19 fix-perm 27;;
