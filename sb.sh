@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.0
+VERSION=2.4.1
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -1795,14 +1795,14 @@ inbound_port_free(){
  local cfg=$1 type=$2 p=$3 sockets
  jq -e --arg t "$type" --argjson p "$p" '
  all(.inbounds[]?; .listen_port!=$p or
- (if $t=="hysteria2" then (.type=="anytls" or .type=="vless" or .type=="snell" or .type=="trojan" or .type=="http")
- elif $t=="shadowsocks" then false
+ (if ($t=="hysteria2" or $t=="tuic") then (.type=="anytls" or .type=="vless" or .type=="snell" or .type=="trojan" or .type=="http")
+ elif ($t=="shadowsocks" or $t=="mixed") then false
  else .type=="hysteria2" or .type=="tuic" end))' "$cfg" >/dev/null || return 1
- if [[ $type != hysteria2 ]]; then
+ if [[ $type != hysteria2 && $type != tuic ]]; then
   sockets=$(ss -H -lnt "sport = :$p") || return 1
   [[ -z $sockets ]] || return 1
  fi
- if [[ $type == hysteria2 || $type == shadowsocks ]]; then
+ if [[ $type == hysteria2 || $type == tuic || $type == shadowsocks || $type == mixed ]]; then
   sockets=$(ss -H -lnu "sport = :$p") || return 1
   [[ -z $sockets ]] || return 1
  fi
@@ -1819,7 +1819,7 @@ inbound_password(){
 }
 inbound_add() (
  w=''; created=''; committed=0
- local type tag base i p default mode listen pw sni='' cp='' kp='' keys priv uuid sid target method bytes v shape certsource='无' rows choice source_c source_k domain u g transport default_sni
+ local type tag base i p default mode listen pw ws_path flow cc user sni='' cp='' kp='' keys priv uuid sid target method bytes v shape certsource='无' rows choice source_c source_k domain u g transport default_sni
  [[ -s $C ]] || { err '请先安装服务'; exit 1; }
  need jq openssl sing-box ss python3 || exit 1
  umask 077
@@ -1828,8 +1828,17 @@ inbound_add() (
  trap 'if [[ -n ${created:-} && ${committed:-0} == 0 ]] && jq -e --arg p "$created/" "all(.inbounds[]?; ((.tls.certificate_path//\"\")|startswith(\$p)|not) and ((.tls.key_path//\"\")|startswith(\$p)|not))" "$C" >/dev/null 2>&1; then rm -rf -- "$created"; fi; [[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
  cp "$C" "$w/base" || exit 1
  ui_menu_title '添加协议入站'
- type=$(choose_existing '代理协议' "${1:-anytls}" $'hysteria2\tHysteria2\nanytls\tAnyTLS\nvless\tVLESS REALITY\nshadowsocks\tShadowsocks\nsnell\tSnell') || exit 0
- case $type in hysteria2) default=443; transport=UDP; base=hy2-in;; anytls) default=59007; transport=TCP; base=anytls-in;; vless) default=443; transport=TCP; base=vless-reality-in;; shadowsocks) default=18834; transport=TCP/UDP; base=ss-in;; snell) default=8443; transport=TCP; base=snell-in;; esac
+ columns '◆ 常用代理协议|01 Hysteria2|02 AnyTLS|03 VLESS REALITY|04 Shadowsocks 2022|05 Snell' '◆ 扩展代理协议|06 VLESS WS + TLS|07 VLESS TCP + TLS|08 Trojan TLS|09 TUIC v5|10 SOCKS5 / HTTP'
+ echo '11 导入原生入站 JSON / 00 返回'
+ local -a types=(hysteria2 anytls vless shadowsocks snell vless-ws vless-tls trojan tuic mixed json)
+ local selected default_choice=2
+ for i in "${!types[@]}"; do [[ "${types[i]}" != "${1:-anytls}" ]] || default_choice=$((i+1)); done
+ selected=$(ask '协议编号' "$default_choice") || exit 0
+ if [[ $selected =~ ^[0-9]{1,2}$ ]]; then
+  i=$((10#$selected)); ((i>=1 && i<=11)) || exit 0; type=${types[i-1]}
+ else type=$selected; fi
+ if [[ $type == json ]]; then inbound_import; exit $?; fi
+ case $type in hysteria2) default=443; transport=UDP; base=hy2-in;; anytls) default=59007; transport=TCP; base=anytls-in;; vless) default=443; transport=TCP; base=vless-reality-in;; shadowsocks) default=18834; transport=TCP/UDP; base=ss-in;; snell) default=8443; transport=TCP; base=snell-in;; vless-ws|vless-tls|trojan) default=443; transport=TCP; base=$type-in;; tuic) default=443; transport=UDP; base=tuic-in;; mixed) default=1080; transport=TCP/UDP; base=mixed-in;; *) err '不支持的协议'; exit 1;; esac
  tag=$base; i=2
  while jq -e --arg t "$tag" 'any(.inbounds[]?;.tag==$t)' "$w/base" >/dev/null; do tag="$base-$i"; ((i+=1)); done
  tag=$(ask '新入站唯一标签' "$tag") || exit 1
@@ -1853,12 +1862,14 @@ inbound_add() (
  done
  msg OK "监听端口 $p/$transport 可用（部署前再次检查）"
  echo 'NAT VPS 请确认供应商允许此端口及公网映射；不会自动修改防火墙。'
- listen=$(choose_existing '监听地址' 0.0.0.0 $'0.0.0.0\tIPv4 全部\n::\tIPv6 通配（双栈取决于系统）\n127.0.0.1\t本地 IPv4\ncustom\t自定义') || exit 0
+ choice=0.0.0.0; [[ $type != mixed ]] || choice=127.0.0.1
+ listen=$(choose_existing '监听地址' "$choice" $'0.0.0.0\tIPv4 全部\n::\tIPv6 通配（双栈取决于系统）\n127.0.0.1\t本地 IPv4\ncustom\t自定义') || exit 0
  if [[ $listen == custom ]]; then listen=$(ask '本机监听 IP' '') || exit 1; fi
  python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1])' "$listen" || { err '监听 IP 无效'; exit 1; }
  case $type in
- hysteria2|anytls)
-  pw=$(inbound_password) || exit 0
+ hysteria2|anytls|vless-ws|vless-tls|trojan|tuic)
+  pw=''
+  if [[ $type != vless-ws && $type != vless-tls ]]; then pw=$(inbound_password) || exit 0; fi
   rows=$'self\t独立自签证书\nexisting\t复用已有入站证书\nacme\t复制已有 ACME 证书（独立副本）\nexternal\t复制外部证书文件'
   choice=self
   if jq -e 'any(.inbounds[]?;.tls.certificate_path and .tls.key_path)' "$w/base" >/dev/null; then choice=existing; fi
@@ -1891,7 +1902,33 @@ inbound_add() (
   fi
   acme_pair_check "$cp" "$kp" || { err '证书过期、无法读取或私钥不匹配'; exit 1; }
   openssl x509 -in "$cp" -noout -checkhost "$sni" | grep -q 'does match certificate' || { err '证书不覆盖该 SNI'; exit 1; }
-  jq -n --arg t "$tag" --arg type "$type" --arg l "$listen" --argjson p "$p" --arg pw "$pw" --arg s "$sni" --arg cp "$cp" --arg kp "$kp" '{type:$type,tag:$t,listen:$l,listen_port:$p,users:[{name:"client",password:$pw}],tls:{enabled:true,server_name:$s,certificate_path:$cp,key_path:$kp}}' > "$w/node" || exit 1;;
+  jq -n --arg t "$tag" --arg type "$type" --arg l "$listen" --argjson p "$p" --arg pw "$pw" --arg s "$sni" --arg cp "$cp" --arg kp "$kp" '{type:$type,tag:$t,listen:$l,listen_port:$p,users:[{name:"client",password:$pw}],tls:{enabled:true,server_name:$s,certificate_path:$cp,key_path:$kp}}' > "$w/raw" || exit 1
+  case $type in
+   vless-ws|vless-tls)
+    uuid=$(sing-box generate uuid) || exit 1; flow=''
+    if [[ $type == vless-ws ]]; then
+     ws_path=$(ask 'WebSocket Path' '/ws') || exit 1
+     [[ $ws_path == /* && $ws_path != *[[:space:]]* ]] || { err 'WS Path 无效'; exit 1; }
+     jq --arg id "$uuid" --arg path "$ws_path" '.type="vless"|.users=[{name:"client",uuid:$id}]|.transport={type:"ws",path:$path}' "$w/raw" > "$w/node" || exit 1
+    else
+     flow=$(choose_existing 'VLESS Flow' none $'none\nxtls-rprx-vision') || exit 0
+     jq --arg id "$uuid" --arg f "$flow" '.type="vless"|.users=[({name:"client",uuid:$id}+(if $f=="none" then {} else {flow:$f} end))]' "$w/raw" > "$w/node" || exit 1
+    fi;;
+   tuic)
+    uuid=$(sing-box generate uuid) || exit 1
+    cc=$(choose_existing 'TUIC 拥塞控制' bbr $'bbr\ncubic\nnew_reno') || exit 0
+    jq --arg id "$uuid" --arg cc "$cc" '.users[0].uuid=$id|.congestion_control=$cc|.tls.alpn=["h3"]' "$w/raw" > "$w/node" || exit 1;;
+   *) cp "$w/raw" "$w/node" || exit 1;;
+  esac;;
+ mixed)
+  user=$(ask '代理认证用户名' client) || exit 1
+  [[ -n $user ]] || exit 1
+  pw=$(inbound_password) || exit 0
+  if [[ $listen != 127.0.0.1 && $listen != ::1 ]]; then
+   echo '警告：SOCKS/HTTP 认证不加密，建议仅在可信网络或 SSH 隧道中使用。'
+   confirm '仍在非回环地址监听？' || exit 0
+  fi
+  jq -n --arg t "$tag" --arg l "$listen" --argjson p "$p" --arg u "$user" --arg pw "$pw" '{type:"mixed",tag:$t,listen:$l,listen_port:$p,users:[{username:$u,password:$pw}]}' > "$w/node" || exit 1;;
  vless)
   target=$(ask 'REALITY TLS 目标域名' www.apple.com) || exit 1
   [[ $target =~ ^[A-Za-z0-9.-]+$ ]] || exit 1
@@ -1948,9 +1985,35 @@ inbound_add() (
   cp=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|.tls.certificate_path' "$C")
   printf 'TLS SPKI SHA256 Base64: '; pin "$cp"; echo
  fi
- echo '完整分享链接可通过入站管理 → 查看节点信息获取。'
+ echo '可通过入站管理 → 查看节点信息获取客户端配置。'
 )
 
+# Import a single local native inbound; reject unauthenticated proxy listeners.
+inbound_import() (
+ local w path tag type p
+ umask 077
+ w=$(mktemp -d) || exit 1
+ trap 'rm -rf -- "$w"' EXIT
+ path=$(ask '原生入站 JSON 文件路径' '') || exit 1
+ [[ -f $path ]] || { err '文件不存在'; exit 1; }
+ jq -e 'if has("inbounds") then .inbounds|select(length==1)|.[0] else . end|select(type=="object" and (.tag|type=="string") and (.listen_port|type=="number"))' "$path" > "$w/node" || { err '仅支持单个入站对象'; exit 1; }
+ tag=$(jq -r .tag "$w/node"); type=$(jq -r .type "$w/node"); p=$(jq -r .listen_port "$w/node")
+ [[ $tag =~ ^[A-Za-z0-9_.-]{1,100}$ ]] && port "$p" || { err '标签或端口无效'; exit 1; }
+ case $type in vless|anytls|hysteria2|trojan|tuic|mixed|socks|http|shadowsocks|snell) ;; *) err '不支持导入此入站类型'; exit 1;; esac
+ jq -e 'if .type=="shadowsocks" then (.password|type=="string" and length>0) and .method!="none" elif .type=="snell" then (.psk|type=="string" and length>0) else (.users|type=="array" and length>0) and all(.users[]; ((.password//.uuid//"")|type=="string" and length>0)) end' "$w/node" >/dev/null || { err '拒绝无认证入站'; exit 1; }
+ jq -e --arg t "$tag" 'any(.inbounds[]?;.tag==$t)' "$C" >/dev/null && { err '标签重复'; exit 1; }
+ local transport=$type
+ [[ $type != socks && $type != http ]] || transport=mixed
+ inbound_port_free "$C" "$transport" "$p" || { err '端口冲突'; exit 1; }
+ cp "$C" "$w/base" || exit 1
+ jq --slurpfile n "$w/node" '.inbounds += $n' "$w/base" > "$w/new" || exit 1
+ check "$w/new" || exit 1
+ jq '{type,tag,listen,listen_port}' "$w/node"
+ echo '导入引用的证书及其他文件须已存在并可被服务读取；不自动复制。'
+ confirm '添加原生入站并重启服务？' || exit 0
+ cmp -s "$C" "$w/base" && inbound_port_free "$C" "$transport" "$p" || { err '配置或端口已变化'; exit 1; }
+ apply "$w/new"
+)
 inbound_delete(){
  local t
  [[ -s $C ]] || return 1
