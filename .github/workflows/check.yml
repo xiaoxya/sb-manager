@@ -6,22 +6,48 @@ on:
 permissions:
   contents: read
 jobs:
-  check:
+  syntax:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Bash syntax
-        run: bash -n sb.sh
-      - name: URI parser regression
-        run: |
+      - run: bash -n sb.sh && bash -n tests/core-smoke.sh
+  uri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
           source ./sb.sh
           manager_uri_test
-      - name: Install pinned core for smoke test
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install latest stable core
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          curl -fL --retry 2 https://github.com/SagerNet/sing-box/releases/download/v1.14.5/sing-box-1.14.5-linux-amd64.tar.gz -o /tmp/sb-core.tar.gz
+          set -euo pipefail
+          gh api repos/SagerNet/sing-box/releases/latest > /tmp/sb-release.json
+          tag=$(jq -er .tag_name /tmp/sb-release.json)
+          version=${tag#v}
+          asset="sing-box-${version}-linux-${ARCH}.tar.gz"
+          url=$(jq -er --arg a "$asset" '.assets[] | select(.name==$a) | .browser_download_url' /tmp/sb-release.json)
+          echo "Release: $tag; asset: $asset"
+          curl -fL --retry 3 --max-time 180 "$url" -o /tmp/sb-core.tar.gz
           tar -xzf /tmp/sb-core.tar.gz -C /tmp
-          sudo install -m 755 /tmp/sing-box-1.14.5-linux-amd64/sing-box /usr/local/bin/sing-box
+          sudo install -m 755 "/tmp/sing-box-${version}-linux-${ARCH}/sing-box" /usr/local/bin/sing-box
           sing-box version
       - name: Core config smoke tests
         run: bash tests/core-smoke.sh
+      - name: Local TCP and UDP interoperability
+        run: python3 tests/loopback.py
