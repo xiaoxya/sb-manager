@@ -550,7 +550,7 @@ permissions(){
  if [[ -d /etc/sing-box/cert ]]; then chown root:"$g" /etc/sing-box/cert; chmod 750 /etc/sing-box/cert; find /etc/sing-box/cert -maxdepth 1 -type f \( -name '*.key' -o -name 'privkey.pem' \) -exec chown root:"$g" {} + -exec chmod 640 {} +; find /etc/sing-box/cert -maxdepth 1 -type f -name fullchain.pem -exec chmod 644 {} +; fi
 }
 apply(){
- local new=$1 old='' stage was=0; policy_migrate || return 1; check "$new" || return 1; systemctl is-active --quiet sing-box && was=1
+ local new=$1 old='' stage was=0; policy_migrate || return 1; business_guard "$new" || { err '业务节点专属规则缺失或顺序错误，拒绝应用；请使用业务管理菜单'; return 1; }; check "$new" || return 1; systemctl is-active --quiet sing-box && was=1
  if [[ -f $C ]]; then old=$(backup) || return 1; fi
  mkdir -p /etc/sing-box; stage=$(mktemp /etc/sing-box/.config.XXXXXX) || return 1; cp "$new" "$stage" && mv "$stage" "$C" || return 1
  if permissions && sing-box check -C /etc/sing-box && systemctl restart sing-box && sleep 2 && systemctl is-active --quiet sing-box; then msg OK "配置已应用，备份 ${old:-无（首次安装）}"; return 0; fi
@@ -957,6 +957,7 @@ for i in c['inbounds']:
   auth=base64.urlsafe_b64encode((i['method']+':'+i['password']).encode()).decode().rstrip('=')
   print(f"ss://{auth}@{h}:{p}#{i['tag']}")
 PYLINK
+ [[ $? == 0 ]] || return 1
  [[ $view != details ]] || echo '自签链接中的 insecure=1 仅为兼容部分客户端；优先手动设置上面的公钥指纹。'
  else
   [[ $view == details ]] || { err '请先设置公网连接地址'; return 1; }
@@ -1148,7 +1149,7 @@ monitor_live() (
 monitor_tag() (
  trap 'exit 0' INT
  local tag pattern
- tag=$(select_inbound '监控入站' '') || exit 0
+ tag=${1:-}; [[ -n $tag ]] || tag=$(select_inbound '监控入站' '') || exit 0
  pattern=$(python3 -c 'import re,sys;print(r"inbound/[^[]+\["+re.escape(sys.argv[1])+r"\]")' "$tag") || exit 1
  echo '按 Ctrl+C 返回；仅显示该入站日志'
  journalctl -u sing-box.service -n 0 -f -o cat | grep --line-buffered -E -- "$pattern"
@@ -2221,7 +2222,7 @@ inbound_password(){
 }
 inbound_add() (
  w=''; created=''; committed=0
- local type tag base i p default mode listen pw ws_path flow cc user sni='' cp='' kp='' keys priv uuid sid target method bytes v shape certsource='无' rows choice source_c source_k domain u g transport default_sni
+ local business=${2:-} biz_domains='' biz_target='' type tag base i p default mode listen pw ws_path flow cc user sni='' cp='' kp='' keys priv uuid sid target method bytes v shape certsource='无' rows choice source_c source_k domain u g transport default_sni
  [[ -s $C ]] || { err '请先安装服务'; exit 1; }
  need jq openssl sing-box ss python3 || exit 1
  umask 077
@@ -2229,6 +2230,11 @@ inbound_add() (
  # Never delete a certificate that might still be referenced after a failed rollback.
  trap 'if [[ -n ${created:-} && ${committed:-0} == 0 ]] && jq -e --arg p "$created/" "all(.inbounds[]?; ((.tls.certificate_path//\"\")|startswith(\$p)|not) and ((.tls.key_path//\"\")|startswith(\$p)|not))" "$C" >/dev/null 2>&1; then rm -rf -- "$created"; fi; [[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
  cp "$C" "$w/base" || exit 1
+ if [[ $business == business ]]; then
+  ui_menu_title '创建授权业务节点'
+  echo '业务域名用于实际目的地址匹配，不改变 TLS Host/SNI，不代表运营商免计费。'
+  type=$(choose_existing '接入协议' anytls $'vless-ws\tVLESS WebSocket + TLS\ntrojan\tTrojan TLS\nanytls\tAnyTLS\nvless-tls\tVLESS TCP + TLS') || exit 0
+ else
  ui_menu_title '添加协议入站'
  columns '◆ 常用代理协议|01 Hysteria2|02 AnyTLS|03 VLESS REALITY|04 Shadowsocks 2022|05 Snell' '◆ 扩展代理协议|06 VLESS WS + TLS|07 VLESS TCP + TLS|08 Trojan TLS|09 TUIC v5|10 SOCKS5 / HTTP'
  ui_separator
@@ -2241,13 +2247,20 @@ inbound_add() (
  if [[ $selected =~ ^[0-9]{1,2}$ ]]; then
   i=$((10#$selected)); ((i>=1 && i<=11)) || exit 0; type=${types[i-1]}
  else type=$selected; fi
+ fi
  if [[ $type == json ]]; then inbound_import; exit $?; fi
  case $type in hysteria2) default=443; transport=UDP; base=hy2-in;; anytls) default=59007; transport=TCP; base=anytls-in;; vless) default=443; transport=TCP; base=vless-reality-in;; shadowsocks) default=18834; transport=TCP/UDP; base=ss-in;; snell) default=8443; transport=TCP; base=snell-in;; vless-ws|vless-tls|trojan) default=443; transport=TCP; base=$type-in;; tuic) default=443; transport=UDP; base=tuic-in;; mixed) default=1080; transport=TCP/UDP; base=mixed-in;; *) err '不支持的协议'; exit 1;; esac
+ if [[ $business == business ]]; then base="sb-biz-$type"; fi
  tag=$base; i=2
  while jq -e --arg t "$tag" 'any(.inbounds[]?;.tag==$t)' "$w/base" >/dev/null; do tag="$base-$i"; ((i+=1)); done
  tag=$(ask '新入站唯一标签' "$tag") || exit 1
  [[ $tag =~ ^[A-Za-z0-9_.-]{1,100}$ ]] && [[ $tag != . && $tag != .. ]] || { err '标签无效'; exit 1; }
  jq -e --arg t "$tag" 'any(.inbounds[]?;.tag==$t)' "$w/base" >/dev/null && { err '标签重复'; exit 1; }
+ if [[ $business == business ]]; then
+  [[ $tag == sb-biz-* ]] || { err '授权业务节点标签必须以 sb-biz- 开头'; exit 1; }
+  biz_domains=$(business_domains_choose) || exit 0
+  biz_target=$(business_target) || exit 0
+ elif [[ $tag == sb-biz-* ]]; then err 'sb-biz- 为业务节点保留前缀'; exit 1; fi
  while true; do
   mode=$(choose_existing '监听端口' default "$(printf 'default\t默认端口 %s\nrandom\t随机可用端口\ncustom\t自定义端口' "$default")") || exit 0
   case $mode in
@@ -2359,8 +2372,16 @@ inbound_add() (
   fi;;
  esac
  jq --slurpfile n "$w/node" '.inbounds += $n' "$w/base" > "$w/new" || exit 1
+ if [[ $business == business ]]; then
+  business_rules_build "$w/new" "$tag" "$biz_domains" "$biz_target" > "$w/business" || exit 1
+  mv "$w/business" "$w/new" || exit 1
+ fi
  ui_menu_title '新入站配置确认'
- printf '协议：%s\n标签：%s\n监听：%s / %s / %s\n证书来源：%s\n路由：继承现有全局策略\n' "$type" "$tag" "$listen" "$p" "$transport" "$certsource"
+ printf '协议：%s\n标签：%s\n监听：%s / %s / %s\n证书来源：%s\n' "$type" "$tag" "$listen" "$p" "$transport" "$certsource"
+ if [[ $business == business ]]; then
+  printf '业务目的域名：%s\n业务出站：%s\n' "$biz_domains" "$biz_target"
+  echo '仅匹配真实业务目的域名；未匹配域名拒绝。业务专用规则优先于普通分流规则。'
+ else echo '路由：继承现有全局策略'; fi
  [[ -z $sni ]] || printf 'TLS SNI：%s\n' "$sni"
  [[ $certsource != acme ]] || echo '注意：独立 ACME 副本需要手动更新，现有自动续期只部署共享证书。'
  check "$w/new" || { err '核心不支持该参数或完整配置校验失败'; exit 1; }
@@ -2403,7 +2424,7 @@ inbound_import() (
  [[ -f $path ]] || { err '文件不存在'; exit 1; }
  jq -e 'if has("inbounds") then .inbounds|select(length==1)|.[0] else . end|select(type=="object" and (.tag|type=="string") and (.listen_port|type=="number"))' "$path" > "$w/node" || { err '仅支持单个入站对象'; exit 1; }
  tag=$(jq -r .tag "$w/node"); type=$(jq -r .type "$w/node"); p=$(jq -r .listen_port "$w/node")
- [[ $tag =~ ^[A-Za-z0-9_.-]{1,100}$ ]] && port "$p" || { err '标签或端口无效'; exit 1; }
+ [[ $tag =~ ^[A-Za-z0-9_.-]{1,100}$ && $tag != sb-biz-* ]] && port "$p" || { err '标签或端口无效（sb-biz- 为保留前缀）'; exit 1; }
  case $type in vless|anytls|hysteria2|trojan|tuic|mixed|socks|http|shadowsocks|snell) ;; *) err '不支持导入此入站类型'; exit 1;; esac
  jq -e 'if .type=="shadowsocks" then (.password|type=="string" and length>0) and .method!="none" elif .type=="snell" then (.psk|type=="string" and length>0) else (.users|type=="array" and length>0) and all(.users[]; ((.password//.uuid//"")|type=="string" and length>0)) end' "$w/node" >/dev/null || { err '拒绝无认证入站'; exit 1; }
  jq -e --arg t "$tag" 'any(.inbounds[]?;.tag==$t)' "$C" >/dev/null && { err '标签重复'; exit 1; }
@@ -2429,11 +2450,175 @@ inbound_delete(){
  confirm "仅删除 $t（保留证书及其他节点，服务将重启）?" || return 0
  edit --arg t "$t" '.inbounds |= map(select(.tag!=$t))'
 }
+# Authorized destination-domain profiles; never substitute these for TLS SNI.
+business_domains_choose(){
+ local preset value match
+ preset=$(choose_existing '业务目的域名预设' douyin $'douyin\t抖音（业务域名）\nmaps\tGoogle Maps\ngrab\tGrab\ncustom\t自定义域名') || return 1
+ case $preset in
+  douyin) printf '%s' '{"domain_suffix":["douyin.com"]}';;
+  maps) printf '%s' '{"domain":["maps.google.com"]}';;
+  grab) printf '%s' '{"domain_suffix":["grab.com"]}';;
+  custom)
+   match=$(choose_existing '匹配方式' domain $'domain\t精确匹配\ndomain_suffix\t域名后缀') || return 1
+   value=$(ask '目的域名（英文逗号分隔，不含 URL 或通配符）' '') || return 1
+   python3 - "$match" "$value" <<'PYBIZ'
+import json,re,sys,ipaddress
+out=[]
+for raw in sys.argv[2].split(","):
+ d=raw.strip().lower().rstrip(".")
+ try: d=d.encode("idna").decode()
+ except UnicodeError: sys.exit("域名格式错误")
+ if len(d)>253 or "." not in d or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",x) for x in d.split(".")): sys.exit("域名格式错误")
+ try: ipaddress.ip_address(d)
+ except ValueError: pass
+ else: sys.exit("不接受 IP 地址")
+ if d not in out: out.append(d)
+if not out or len(out)>100: sys.exit("域名数量必须为1–100")
+print(json.dumps({sys.argv[1]:out},separators=(",",":")))
+PYBIZ
+   ;;
+ esac
+}
+business_target(){
+ local rows
+ rows=$(jq -r '.outbounds[]|select(.type!="block" and .type!="dns")|[.tag,.type]|@tsv' "$C") || return 1
+ choose_existing '业务出站' direct "$rows"
+}
+# Keep all existing ordinary rules. The dedicated route block is inserted before
+# ordinary routing, after the leading IPv6 reject if present. Only actual
+# destination domains are matched; no sniff/Host/SNI rewriting is introduced.
+business_rules_build(){
+ local cfg=$1 tag=$2 domains=$3 target=$4
+ jq -e --arg t "$tag" --argjson d "$domains" --arg o "$target" '
+  def owned: .inbound==[$t] and
+   ((.action=="route" and (has("domain") or has("domain_suffix"))) or
+    (.action=="reject" and ((keys|sort)==["action","inbound"] or (keys|sort)==["action","inbound","ip_is_private"])));
+  select(any(.inbounds[]?;.tag==$t) and any(.outbounds[]?;.tag==$o))
+  | .route.rules=((.route.rules//[])|map(select(owned|not)))
+  | (.route.rules|[.[]|select(.=={"ip_version":6,"action":"reject","method":"default","no_drop":true})]) as $v6
+  | .route.rules=($v6+[{inbound:[$t],ip_is_private:true,action:"reject"},
+      ({inbound:[$t],action:"route",outbound:$o}+$d),
+      {inbound:[$t],action:"reject"}]+[.route.rules[]|select(.!={"ip_version":6,"action":"reject","method":"default","no_drop":true})])
+ ' "$cfg"
+}
+# Fail closed if a generic route edit would remove or reorder a business block.
+# Other explicit global reject rules may precede business blocks; ordinary route
+# rules must follow the blocks. This is routing policy, not an anti-spoof ACL.
+business_guard(){
+ jq -e '
+  [.inbounds[]?|.tag|select(startswith("sb-biz-"))] as $tags
+  | (.route.rules//[]) as $r
+  | all($tags[]; . as $t |
+    [$r|to_entries[]|select(.value.inbound==[$t])] as $b |
+    ($b|length)==3 and
+    $b[0].value=={inbound:[$t],ip_is_private:true,action:"reject"} and
+    ($b[1].value.action=="route" and ($b[1].value|((.domain//[])+(.domain_suffix//[])|length)>0)) and
+    $b[2].value=={inbound:[$t],action:"reject"} and
+    $b[1].key==$b[0].key+1 and $b[2].key==$b[1].key+1 and
+    all($r[:$b[0].key][]; . as $p | ($p.action=="reject" or ($p.inbound|type=="array" and length==1 and (.[0] as $x|$tags|index($x)!=null)))))
+ ' "$1" >/dev/null
+}
+business_select(){
+ local rows
+ rows=$(jq -r '.inbounds[]?|select(.tag|startswith("sb-biz-"))|[.tag,.type,.listen_port]|@tsv' "$C") || return 1
+ choose_existing '业务节点' '' "$rows"
+}
+business_list(){
+ jq -r '.inbounds[]?|select(.tag|startswith("sb-biz-"))|[.tag,.type,.listen_port]|@tsv' "$C"
+}
+business_domain_list(){
+ local t=$1
+ jq --arg t "$t" '.route.rules[]?|select(.inbound==[$t] and .action=="route")|{domain,domain_suffix,outbound}' "$C"
+}
+business_domain_edit() (
+ w=''
+ local tag=$1 domains target
+ domains=$(business_domains_choose) || exit 0
+ target=$(business_target) || exit 0
+ w=$(mktemp -d) || exit 1
+ trap '[[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
+ cp "$C" "$w/base" || exit 1
+ business_rules_build "$w/base" "$tag" "$domains" "$target" > "$w/new" || exit 1
+ confirm '替换此业务节点的目的域名及出站（重启服务）？' || exit 0
+ cmp -s "$C" "$w/base" || { err '配置已变化，请重试'; exit 1; }
+ apply "$w/new"
+)
+business_delete() (
+ w=''
+ local tag
+ tag=$(business_select) || exit 0
+ [[ $(jq '.inbounds|length' "$C") -gt 1 ]] || { err '至少保留一个入站'; exit 1; }
+ w=$(mktemp -d) || exit 1
+ trap '[[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
+ cp "$C" "$w/base" || exit 1
+ jq --arg t "$tag" 'del(.inbounds[]|select(.tag==$t))|.route.rules|=map(select(.inbound!=[$t]))' "$w/base" > "$w/new" || exit 1
+ if jq -e --arg t "$tag" 'any(..|strings;.==$t)' "$w/new" >/dev/null || { [[ -s $POLICY ]] && jq -e --arg t "$tag" 'any(..|strings;.==$t)' "$POLICY" >/dev/null; }; then err '节点还有其他引用，请先解除'; exit 1; fi
+ confirm "删除业务节点 $tag 及其专属规则（保留证书）？" || exit 0
+ cmp -s "$C" "$w/base" || exit 1
+ apply "$w/new"
+)
+business_dns_test(){
+ local tag=$1 d
+ echo '检测业务目的域名的系统 DNS，不判断计费或代理出口。'
+ while IFS= read -r d; do
+  printf '%s\n' "$d"
+  if timeout 8 getent ahosts "$d" | head -n 3; then :; else echo '[FAIL] DNS'; fi
+ done < <(jq -r --arg t "$tag" '.route.rules[]?|select(.inbound==[$t] and .action=="route")|(.domain//[])+(.domain_suffix//[])|.[]' "$C")
+}
+business_domain_menu(){
+ local t n
+ t=$(business_select) || return
+ while true; do
+  ui_menu_title '业务域名管理'
+  business_domain_list "$t"
+  columns '01 抖音 / Google Maps / Grab 及自定义预设|02 替换业务域名与出站' '03 查看业务域名|04 DNS 检测|00 返回'
+  read -rp "$(ui_prompt '请选择操作：')" n || return
+  case $n in 1|01|2|02) business_domain_edit "$t";; 3|03) business_domain_list "$t";; 4|04) business_dns_test "$t";; 0|00) return;; *) err '无效选项';; esac
+  ui_pause || return
+ done
+}
+business_health(){
+ local t=$1 p addr sni
+ manager_core_check || return 1
+ p=$(jq -er --arg t "$t" '.inbounds[]|select(.tag==$t)|.listen_port' "$C") || return 1
+ addr=$(jq -r --arg t "$t" '.inbounds[]|select(.tag==$t)|.listen' "$C")
+ sni=$(jq -r --arg t "$t" '.inbounds[]|select(.tag==$t)|.tls.server_name//empty' "$C")
+ echo 'TCP 监听（不证明公网可达或代理认证）：'
+ ss -H -lnt "sport = :$p"
+ business_dns_test "$t"
+ echo 'TLS 使用节点自身证书；业务域名不用于替代节点 SNI。'
+}
+business_menu(){
+ local n t
+ while true; do
+  ui_menu_title '授权业务节点管理'
+  business_list
+  echo '业务预设不代表运营商免计费；仅用于实际目的域名分流。'
+  columns '◆ 节点配置|01 创建业务节点|02 查看现有节点|03 修改业务域名与出站|04 删除指定节点|05 导出节点信息' '◆ 检测与维护|06 业务域名管理|07 TLS 证书管理|08 节点配置及 DNS 检查|09 实时连接日志|10 连接日志统计'
+  ui_separator; columns '00 返回' ''; ui_separator
+  read -rp "$(ui_prompt '请选择操作：')" n || return
+  case $n in
+   1|01) inbound_add anytls business;;
+   2|02) business_list;;
+   3|03) t=$(business_select) && business_domain_edit "$t";;
+   4|04) business_delete;;
+   5|05) t=$(business_select) && confirm '显示节点分享链接及二维码（含认证信息）？' && node_show_links "$t" both;;
+   6|06) business_domain_menu; continue;;
+   7|07) acme_menu; continue;;
+   8|08) t=$(business_select) && business_health "$t";;
+   9|09) t=$(business_select) && monitor_tag "$t";;
+   10) t=$(business_select) && journalctl -u sing-box.service --since '1 hour ago' --no-pager -o cat | python3 -c 'import re,sys; p=re.compile(r"inbound/[^[]+\["+re.escape(sys.argv[1])+r"\]"); print("最近1小时匹配入站日志行数（非流量字节）：",sum(bool(p.search(x)) for x in sys.stdin))' "$t";;
+   0|00) return;;
+   *) err '无效选项';;
+  esac
+  ui_pause || return
+ done
+}
 service_menu(){
  local n
  while true; do
   ui_menu_title '安装服务 / 入站管理'
-  columns '01 独立代理（初始化）|02 入口中转（初始化）|03 落地服务（初始化）|04 查看现有入站|05 添加协议入站' '06 删除指定入站|07 修改监听端口|08 查看节点信息|09 设置公网地址|00 返回'
+  columns '01 独立代理（初始化）|02 入口中转（初始化）|03 落地服务（初始化）|04 查看现有入站|05 添加协议入站' '06 删除指定入站|07 修改监听端口|08 查看节点信息|09 设置公网地址|10 授权业务节点管理|00 返回'
   ui_separator
   read -rp "$(ui_prompt '请选择操作：')" n || return
   case $n in
@@ -2445,6 +2630,7 @@ service_menu(){
    7|07) change_port;;
    8|08) node_info_menu; continue;;
    9|09) set_public_address;;
+   10) business_menu; continue;;
    0|00) return;;
    *) err '无效选项';;
   esac
