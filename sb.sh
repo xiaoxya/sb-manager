@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.9
+VERSION=2.4.10
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -1000,7 +1000,7 @@ for n in config.get('inbounds',[]):
  if t in ('anytls','hysteria2') and not n.get('tag','').startswith('sb-biz-'):
   print('  注意：兼容分享链接可能跳过 TLS 证书验证。')
  if n.get('tag','').startswith('sb-biz-'):
-  print('  节点类型 : 授权业务节点')
+  print('  节点类型 : 免流节点')
   print('  证书策略 : 分享链接要求 SPKI 指纹验证')
   rules=[r for r in config.get('route',{}).get('rules',[]) if r.get('inbound')==[n['tag']]]
   routes=[r for r in rules if r.get('action')=='route']
@@ -2346,7 +2346,7 @@ inbound_add() (
  trap 'if [[ -n ${created:-} && ${committed:-0} == 0 ]] && jq -e --arg p "$created/" "all(.inbounds[]?; ((.tls.certificate_path//\"\")|startswith(\$p)|not) and ((.tls.key_path//\"\")|startswith(\$p)|not))" "$C" >/dev/null 2>&1; then rm -rf -- "$created"; fi; [[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
  cp "$C" "$w/base" || exit 1
  if [[ $business == business ]]; then
-  ui_menu_title '创建授权业务节点'
+  ui_menu_title '创建免流节点'
   echo '业务域名用于实际目的地址匹配，不改变 TLS Host/SNI，不代表运营商免计费。'
   type=$(choose_existing '接入协议' anytls $'vless-ws\tVLESS WebSocket + TLS\ntrojan\tTrojan TLS\nanytls\tAnyTLS\nvless-tls\tVLESS TCP + TLS') || exit 0
  else
@@ -2372,9 +2372,13 @@ inbound_add() (
  [[ $tag =~ ^[A-Za-z0-9_.-]{1,100}$ ]] && [[ $tag != . && $tag != .. ]] || { err '标签无效'; exit 1; }
  jq -e --arg t "$tag" 'any(.inbounds[]?;.tag==$t)' "$w/base" >/dev/null && { err '标签重复'; exit 1; }
  if [[ $business == business ]]; then
-  [[ $tag == sb-biz-* ]] || { err '授权业务节点标签必须以 sb-biz- 开头'; exit 1; }
+  [[ $tag == sb-biz-* ]] || { err '免流节点标签必须以 sb-biz- 开头'; exit 1; }
   biz_domains=$(business_domains_choose) || exit 0
   biz_target=$(business_target) || exit 0
+  printf '\n已选择业务目的域名（仅用于路由匹配）：\n'
+  jq -r '(.domain // [])[]?, (.domain_suffix // [])[]?' <<< "$biz_domains"
+  printf '业务出站：%s\n' "$biz_target"
+  echo '下一步设置监听和 TLS 证书；证书域名不会替换上述业务域名。'
  elif [[ $tag == sb-biz-* ]]; then err 'sb-biz- 为业务节点保留前缀'; exit 1; fi
  while true; do
   mode=$(choose_existing '监听端口' default "$(printf 'default\t默认端口 %s\nrandom\t随机可用端口\ncustom\t自定义端口' "$default")") || exit 0
@@ -2422,6 +2426,14 @@ inbound_add() (
     source_c=$(ask '证书完整路径' '') || exit 1
     source_k=$(ask '私钥完整路径' '') || exit 1;;
   esac
+  if [[ $business == business ]]; then
+   ui_separator
+   echo 'TLS 接入设置（与业务目的域名独立）'
+   printf '业务目的域名：%s\n' "$(jq -r '[(.domain // [])[], (.domain_suffix // [])[]] | join(", ")' <<< "$biz_domains")"
+   printf '公网连接地址：%s\n' "$(cat "$META" 2>/dev/null || echo '未设置')"
+   printf '证书默认 SNI：%s\n' "$default_sni"
+   echo 'TLS SNI 必须由自己的证书覆盖，不应填写第三方业务域名。'
+  fi
   sni=$(ask 'TLS SNI（证书覆盖的域名）' "$default_sni") || exit 1
   [[ $sni =~ ^[A-Za-z0-9.-]+$ ]] || { err 'SNI 无效'; exit 1; }
   if [[ $business == business ]]; then
@@ -2499,7 +2511,9 @@ inbound_add() (
  ui_menu_title '新入站配置确认'
  printf '协议：%s\n标签：%s\n监听：%s / %s / %s\n证书来源：%s\n' "$type" "$tag" "$listen" "$p" "$transport" "$certsource"
  if [[ $business == business ]]; then
-  printf '业务目的域名：%s\n业务出站：%s\n' "$biz_domains" "$biz_target"
+  printf '业务目的域名：%s\n' "$(jq -r '[(.domain // [])[], (.domain_suffix // [])[]] | join(", ")' <<< "$biz_domains")"
+  printf '业务出站：%s\nTLS 证书域名：%s\n公网连接地址：%s\n' "$biz_target" "$sni" "$(cat "$META" 2>/dev/null || echo '未设置')"
+  echo '业务域名仅用于实际目的地址分流，不代表运营商免计费。'
   echo '仅匹配真实业务目的域名；未匹配域名拒绝。业务专用规则优先于普通分流规则。'
  else echo '路由：继承现有全局策略'; fi
  [[ -z $sni ]] || printf 'TLS SNI：%s\n' "$sni"
@@ -2781,7 +2795,7 @@ business_log_stats(){
 business_menu(){
  local n t
  while true; do
-  ui_menu_title '授权业务节点管理'
+  ui_menu_title '免流节点管理'
   business_list
   echo '业务预设不代表运营商免计费；仅用于实际目的域名分流。'
   columns '◆ 节点配置|01 创建业务节点|02 查看现有节点|03 修改业务域名与出站|04 删除指定节点|05 导出节点信息' '◆ 检测与维护|06 业务域名管理|07 TLS 证书管理|08 节点配置及 DNS 检查|09 实时连接日志|10 连接日志统计'
@@ -2808,7 +2822,7 @@ service_menu(){
  local n
  while true; do
   ui_menu_title '安装服务 / 入站管理'
-  columns '01 独立代理（初始化）|02 入口中转（初始化）|03 落地服务（初始化）|04 查看现有入站|05 添加协议入站' '06 删除指定入站|07 修改监听端口|08 查看节点信息|09 设置公网地址|10 授权业务节点管理|00 返回'
+  columns '01 独立代理（初始化）|02 入口中转（初始化）|03 落地服务（初始化）|04 查看现有入站|05 添加协议入站' '06 删除指定入站|07 修改监听端口|08 查看节点信息|09 设置公网地址|10 免流节点管理|00 返回'
   ui_separator
   read -rp "$(ui_prompt '请选择操作：')" n || return
   case $n in

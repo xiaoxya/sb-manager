@@ -51,11 +51,15 @@ assert pathlib.Path(sys.argv[1]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 PY
 echo '[PASS] PNG encoder'
 node_overview sb-biz-anytls > "$tmp/overview"
-grep -F '授权业务节点' "$tmp/overview"
+grep -F '免流节点' "$tmp/overview"
 grep -F 'maps.google.com' "$tmp/overview"
 grep -F '业务出站 : direct' "$tmp/overview"
 grep -F '业务规则完整性（全局）：通过' "$tmp/overview"
 if grep -Eq 'fixture-business|fixture-ordinary' "$tmp/overview"; then echo '[FAIL] overview leaked credentials'; exit 1; fi
 node_overview ordinary > "$tmp/ordinary"
-if grep -Eq '授权业务节点|maps.google.com|fixture-ordinary' "$tmp/ordinary"; then echo '[FAIL] ordinary overview isolation'; exit 1; fi
+if grep -Eq '免流节点|maps.google.com|fixture-ordinary' "$tmp/ordinary"; then echo '[FAIL] ordinary overview isolation'; exit 1; fi
 echo '[PASS] business overview and credential isolation'
+grep -F 'TLS / SNI : proxy.example.net' "$tmp/overview"
+grep -F '精确域名 : maps.google.com' "$tmp/overview"
+node_links sb-biz-anytls | grep -F 'sni=proxy.example.net' >/dev/null
+echo '[PASS] destination domain and certificate SNI separation'
