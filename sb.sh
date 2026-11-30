@@ -1832,7 +1832,107 @@ sing-box Manager v$VERSION
   sb self-update
 HELP
 }
-proxy_menu(){ local n t; [[ -s $C ]] || return 1; while true; do ui_menu_title '出站节点管理'; proxy_list; columns '01 查看出站详情|02 添加出站|03 修改出站|04 删除出站' '05 测试指定出站|06 设置默认出站|07 测试全部出站|08 分享链接导入|09 导出出站节点|10 中转测试|00 返回'; read -rp "$(ui_prompt '请选择操作：')" n || return; case $n in 1|01) t=$(select_proxy) && jq --arg t "$t" '.outbounds[]|select(.tag==$t)|del(.password,.obfs.password,.uuid,.psk,.userkey)' "$C";; 2|02) proxy_change add;; 3|03) proxy_change edit;; 4|04) proxy_delete;; 5|05) t=$(select_proxy) && proxy_test "$t";; 6|06) set_final;; 7|07) while IFS= read -r t; do echo "==== $t ===="; proxy_test "$t" || echo '[FAIL]'; done < <(jq -r '.outbounds[]|select(.type=="direct" or .type=="anytls" or .type=="hysteria2" or .type=="shadowsocks" or .type=="vless" or .type=="snell" or .type=="trojan" or .type=="tuic" or .type=="socks" or .type=="http")|.tag' "$C");; 8|08) proxy_import;; 9|09) proxy_export;; 10) relay;; 0|00) return;; esac; ui_pause || return; done; }
+# UDP test through an isolated sing-box SOCKS5 UDP ASSOCIATE session.
+# DNS transaction validation includes random ID, response flag and question.
+proxy_udp_test() (
+ w=''; pid=''
+ local tag=$1 p rc
+ need jq python3 sing-box ss || exit 1
+ w=$(mktemp -d) || exit 1
+ trap '[[ -z ${pid:-} ]] || { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; }; [[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
+ trap 'exit 130' INT; trap 'exit 143' TERM
+ jq -e --arg t "$tag" '.outbounds[]|select(.tag==$t)' "$C" > "$w/o" || exit 1
+ if jq -e 'has("detour")' "$w/o" >/dev/null; then err '链式出站暂不支持独立 UDP 测试'; exit 1; fi
+ if jq -e '.type=="http" or .network=="tcp"' "$w/o" >/dev/null; then echo '[SKIP] 出站仅支持 TCP 或配置限制为 TCP'; exit 2; fi
+ p=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])') || exit 1
+ jq -n --slurpfile o "$w/o" --argjson p "$p" '{log:{level:"info"},dns:{servers:[{type:"local",tag:"local-dns"}],final:"local-dns"},inbounds:[{type:"socks",tag:"udp-test",listen:"127.0.0.1",listen_port:$p}],outbounds:[($o[0]|if .server then .domain_resolver={server:"local-dns",strategy:"ipv4_only"} else . end)],route:{default_domain_resolver:"local-dns",final:$o[0].tag}}' > "$w/config.json" || exit 1
+ check "$w/config.json" || exit 1
+ sing-box run -D "$w" -c "$w/config.json" > "$w/log" 2>&1 & pid=$!
+ sleep 2; kill -0 "$pid" 2>/dev/null || { err '临时核心启动失败'; exit 1; }
+ python3 - "$p" <<'PYUDP'
+import socket,struct,secrets,sys,time
+def exact(s,n):
+ data=b""
+ while len(data)<n:
+  part=s.recv(n-len(data))
+  if not part: raise OSError("SOCKS control connection closed")
+  data+=part
+ return data
+def probe(dst):
+ with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=5) as c:
+  c.settimeout(8); c.sendall(b"\x05\x01\x00")
+  if exact(c,2)!=b"\x05\x00": raise ValueError("SOCKS authentication failed")
+  with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as u:
+   u.bind(("127.0.0.1",0)); u.settimeout(8)
+   c.sendall(b"\x05\x03\x00\x01"+socket.inet_aton("127.0.0.1")+struct.pack("!H",u.getsockname()[1]))
+   v,r,z,a=exact(c,4)
+   if (v,r,z)!=(5,0,0): raise ValueError("UDP ASSOCIATE failed")
+   if a==1: h=socket.inet_ntoa(exact(c,4))
+   elif a==3: h=exact(c,exact(c,1)[0]).decode()
+   elif a==4: h=socket.inet_ntop(socket.AF_INET6,exact(c,16))
+   else: raise ValueError("Invalid relay address")
+   port=struct.unpack("!H",exact(c,2))[0]
+   if h=="0.0.0.0": h="127.0.0.1"
+   if h!="127.0.0.1": raise ValueError("Unexpected non-loopback UDP relay")
+   ident=secrets.randbelow(65536)
+   question=b"\x07example\x03com\x00\x00\x01\x00\x01"
+   query=struct.pack("!6H",ident,0x0100,1,0,0,0)+question
+   start=time.monotonic();u.connect((h,port))
+   u.send(b"\x00\x00\x00\x01"+socket.inet_aton(dst)+b"\x00\x35"+query)
+   data=u.recv(65535)
+   if len(data)<22 or data[:4]!=b"\x00\x00\x00\x01" or data[4:8]!=socket.inet_aton(dst) or data[8:10]!=b"\x00\x35": raise ValueError("Unexpected UDP relay header")
+   payload=data[10:]; rid,flags,qd,an,_,_=struct.unpack("!6H",payload[:12])
+   if rid!=ident or not flags&0x8000 or flags&15 or qd!=1 or an<1 or payload[12:12+len(question)]!=question: raise ValueError("DNS response validation failed")
+   print(f"[PASS] UDP DNS {dst}:53 {1000*(time.monotonic()-start):.1f} ms")
+ok=0
+for dst in ("1.1.1.1","8.8.8.8"):
+ try: probe(dst);ok+=1
+ except (OSError,ValueError,struct.error) as e: print(f"[FAIL] {dst}: {e}")
+print(f"UDP DNS success: {ok}/2; not a general UDP throughput or egress IP test")
+sys.exit(0 if ok else 1)
+PYUDP
+ rc=$?
+ exit "$rc"
+)
+proxy_suite(){
+ local t tcp=0 udp=0
+ t=$(select_proxy) || return 1
+ echo '==== TCP / HTTPS 出口测试 ===='
+ proxy_test "$t" || tcp=$?
+ echo '==== UDP DNS 转发测试 ===='
+ proxy_udp_test "$t" || udp=$?
+ printf 'TCP/HTTPS: %s | UDP DNS: %s\n' "$([[ $tcp == 0 ]] && echo PASS || echo FAIL)" "$(case $udp in 0) echo PASS;; 2) echo SKIP;; *) echo FAIL;; esac)"
+ ((tcp==0 && (udp==0 || udp==2)))
+}
+manager_syntax(){
+ bash -n "${BASH_SOURCE[0]}" && msg OK 'Bash 语法检查通过'
+}
+manager_core_check(){
+ need sing-box || return 1
+ sing-box version
+ sing-box check -C /etc/sing-box && msg OK '核心配置检查通过（未启动或重启服务）'
+}
+manager_uri_test() (
+ local uri tag
+ local -a cases=(
+ 'vless://12345678-1234-4234-8234-123456789abc@example.com:443?security=tls&type=ws&path=%2Fws'
+ 'anytls://test@example.com:443?security=tls&headerType=none'
+ 'hysteria2://test@example.com:443?sni=example.com'
+ 'trojan://test@example.com:443?sni=example.com'
+ 'tuic://12345678-1234-4234-8234-123456789abc:test@example.com:443?congestion_control=bbr'
+ 'socks5://user:test@example.com:1080'
+ 'http://user:test@example.com:8080'
+ )
+ local fail=0
+ for uri in "${cases[@]}"; do
+  tag=${uri%%://*}
+  if printf '%s' "$uri" | parse_share_link fixture | jq -e 'type=="object" and .tag=="fixture" and .server=="example.com"' >/dev/null; then echo "[PASS] $tag URI 解析"
+  else echo "[FAIL] $tag URI 解析"; fail=1; fi
+ done
+ echo '仅验证分享链接解析；未验证第三方客户端或实际网络。'
+ exit "$fail"
+)
+proxy_menu(){ local n t; [[ -s $C ]] || return 1; while true; do ui_menu_title '出站节点管理'; proxy_list; columns '01 查看出站详情|02 添加出站|03 修改出站|04 删除出站' '05 测试指定出站|06 设置默认出站|07 测试全部出站|08 分享链接导入|09 导出出站节点|10 中转测试|11 UDP 转发测试|12 协议综合测试|00 返回'; read -rp "$(ui_prompt '请选择操作：')" n || return; case $n in 1|01) t=$(select_proxy) && jq --arg t "$t" '.outbounds[]|select(.tag==$t)|del(.password,.obfs.password,.uuid,.psk,.userkey)' "$C";; 2|02) proxy_change add;; 3|03) proxy_change edit;; 4|04) proxy_delete;; 5|05) t=$(select_proxy) && proxy_test "$t";; 6|06) set_final;; 7|07) while IFS= read -r t; do echo "==== $t ===="; proxy_test "$t" || echo '[FAIL]'; done < <(jq -r '.outbounds[]|select(.type=="direct" or .type=="anytls" or .type=="hysteria2" or .type=="shadowsocks" or .type=="vless" or .type=="snell" or .type=="trojan" or .type=="tuic" or .type=="socks" or .type=="http")|.tag' "$C");; 8|08) proxy_import;; 9|09) proxy_export;; 10) relay;; 11) t=$(select_proxy) && proxy_udp_test "$t";; 12) proxy_suite;; 0|00) return;; esac; ui_pause || return; done; }
 # Store disabled rules and mode snapshots outside the native config.
 POLICY=/var/lib/sb-manager/sb-policy.json
 policy_migrate(){
@@ -3137,7 +3237,7 @@ main_choice(){
   14) monitor;;
   15) security_menu;;
   16) group_menu '日志管理' '01 实时日志|02 日志级别' '03 限制日志容量' logs 13 25;;
-  17) group_menu '系统维护' '01 时间同步|02 系统诊断|03 前台调试' '04 修复权限|05 开机启动' 17 diagnose 19 fix-perm 27;;
+  17) group_menu '系统维护' '01 时间同步|02 系统诊断|03 前台调试' '04 修复权限|05 开机启动|06 管理器语法自检|07 核心配置检查|08 分享链接兼容性测试' 17 diagnose 19 fix-perm 27 syntax-check core-check uri-test;;
   18) group_menu '备份与恢复' '01 创建备份' '02 恢复配置 JSON' backup restore;;
   19) group_menu '磁盘管理' '01 磁盘检查' '02 安全清理' disk clean;;
   *) err '无效主菜单编号';;
@@ -3217,6 +3317,6 @@ menu(){ local n; while true; do
  ui_pause || return
  done; }
 
-dispatch(){ local n=${1:-}; if [[ $n =~ ^0[0-9]$ ]]; then n=$((10#$n)); fi; case $n in '') menu;; menu) if [[ -z ${2:-} ]]; then menu; elif [[ $2 == 20 ]]; then self_update_cli; else main_choice "$2"; fi;; 35|self-update) self_update_cli;; 99|uninstall-service|uninstall-manager) uninstall_manager_cli;; 36|argo) argo_menu;; argo-stability) argo_stability_menu;; 37|dns) dns_menu;; 38|cert|certificate) acme_menu;; 39|security) security_menu;; security-stats) sec_stats;; core-version) sing-box version;; cert-renew) acme_renew;; env) env_report;; 18|diagnose) env_report; diagnose;; add-snell) inbound_add snell;; 2|init|install-service|inbounds) service_menu;; add-inbound) inbound_add "${2:-anytls}";; delete-inbound) inbound_delete;; 26|bbr) bbr_menu;; init-standalone) init_role standalone;; 10|outbounds) proxy_menu;; import-node|import-outbound) proxy_import;; export-outbound|export-node) proxy_export;; change-relay) proxy_change edit;; test-outbound) [[ -n ${2:-} ]] && proxy_test "$2" "${3:-}";; *) legacy_dispatch "$n" "${@:2}";; esac; }
+dispatch(){ local n=${1:-}; if [[ $n =~ ^0[0-9]$ ]]; then n=$((10#$n)); fi; case $n in '') menu;; menu) if [[ -z ${2:-} ]]; then menu; elif [[ $2 == 20 ]]; then self_update_cli; else main_choice "$2"; fi;; 35|self-update) self_update_cli;; 99|uninstall-service|uninstall-manager) uninstall_manager_cli;; 36|argo) argo_menu;; argo-stability) argo_stability_menu;; 37|dns) dns_menu;; 38|cert|certificate) acme_menu;; 39|security) security_menu;; security-stats) sec_stats;; core-version) sing-box version;; cert-renew) acme_renew;; syntax-check) manager_syntax;; core-check) manager_core_check;; uri-test) manager_uri_test;; udp-test) [[ -n ${2:-} ]] && proxy_udp_test "$2";; env) env_report;; 18|diagnose) env_report; diagnose;; add-snell) inbound_add snell;; 2|init|install-service|inbounds) service_menu;; add-inbound) inbound_add "${2:-anytls}";; delete-inbound) inbound_delete;; 26|bbr) bbr_menu;; init-standalone) init_role standalone;; 10|outbounds) proxy_menu;; import-node|import-outbound) proxy_import;; export-outbound|export-node) proxy_export;; change-relay) proxy_change edit;; test-outbound) [[ -n ${2:-} ]] && proxy_test "$2" "${3:-}";; *) legacy_dispatch "$n" "${@:2}";; esac; }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then case ${1:-} in -h|--help|help) show_help; exit 0;; -v|--version|version) printf "sb v%s\n" "$VERSION"; exit 0;; esac; [[ $EUID == 0 ]] || { err '请使用 root'; exit 1; }; case ${1:-} in install-manager|self-update|35|uninstall-manager|uninstall-service|99) ;; *) policy_migrate || exit 1;; esac; dispatch "$@"; fi
