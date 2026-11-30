@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.7
+VERSION=2.4.8
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -62,7 +62,7 @@ ask(){ local a; read -rp "$1 [$2]: " a || return 1; printf '%s' "${a:-$2}"; }
 # Numbered choices: display on stderr so command substitutions return only the value.
 # Input rows are TSV: value first, followed by optional display metadata.
 choose_existing(){
- local prompt=$1 default=$2 rows=$3 line val input i=0 idx default_index=''
+ local prompt=$1 default=$2 rows=$3 line val input i=0 idx default_index='' layout=${4:-} tag type p
  local -a vals=()
  [[ -n $rows ]] || { err '没有可选项目'; return 1; }
  while IFS= read -r line; do
@@ -71,7 +71,16 @@ choose_existing(){
   [[ -n $val ]] || continue
   vals+=("$val")
   ((i+=1))
-  printf '%02d  %s\n' "$i" "$line" >&2
+  if [[ $layout == inbound ]]; then
+   IFS=$'\t' read -r tag type p <<< "$line"
+   if (( $(ui_width) >= 48 )) && [[ ${#tag} -le 24 && ${#type} -le 14 ]]; then
+    printf '%02d  %-24s %-14s %s\n' "$i" "$tag" "$type" "$p" >&2
+   else
+    printf '%02d  %s\n    %s / %s\n' "$i" "$tag" "$type" "$p" >&2
+   fi
+  else
+   printf '%02d  %s\n' "$i" "$line" >&2
+  fi
   [[ $val != "$default" ]] || default_index=$i
  done <<< "$rows"
  ((i>0)) || { err '没有可选项目'; return 1; }
@@ -93,7 +102,7 @@ choose_existing(){
 select_inbound(){
  local rows
  rows=$(jq -r '.inbounds[]?|[.tag,.type,(.listen_port//"-")]|@tsv' "$C") || return 1
- choose_existing "${1:-入站}" "${2:-}" "$rows"
+ choose_existing "${1:-入站}" "${2:-}" "$rows" inbound
 }
 select_ruleset(){
  local rows
@@ -972,6 +981,41 @@ PYLINK
   [[ $view == details ]] || { err '请先设置公网连接地址'; return 1; }
  fi
 }
+# Read-only node overview: never print credentials or private keys.
+node_overview(){
+ local tag=${1:-} h
+ h=$(cat "$META" 2>/dev/null || echo '未设置公网地址')
+ python3 - "$C" "$tag" "$h" <<'PYNODE'
+import json,sys
+def clean(v):
+ return ''.join(c if c.isprintable() else '?' for c in str(v))
+for n in json.load(open(sys.argv[1])).get('inbounds',[]):
+ if sys.argv[2] and n.get('tag')!=sys.argv[2]: continue
+ t=n.get('type','-'); tls=n.get('tls') or {}; tr=n.get('transport') or {}
+ print('╭─ 基础信息 · NODE INFO')
+ for k,v in [('节点名称',n.get('tag','-')),('协议类型',{'anytls':'AnyTLS','hysteria2':'Hysteria2','vless':'VLESS','shadowsocks':'Shadowsocks'}.get(t,t)),('公网地址',sys.argv[3]),('监听地址',n.get('listen','-')),('监听端口',n.get('listen_port','-')),('传输类型',tr.get('type','UDP / QUIC' if t in ('hysteria2','tuic') else 'TCP')),('认证信息','已隐藏'),('用户数量',len(n.get('users') or [])),('TLS / SNI',tls.get('server_name') or ('已启用' if tls.get('enabled') else '未启用')),('REALITY','已启用' if (tls.get('reality') or {}).get('enabled') else '未启用')]:
+  print('  '+k+' : '+clean(v))
+ if n.get('method'): print('  加密方法 : '+clean(n['method']))
+ if t in ('anytls','hysteria2') and not n.get('tag','').startswith('sb-biz-'):
+  print('  注意：兼容分享链接可能跳过 TLS 证书验证。')
+ print('╰─')
+PYNODE
+}
+node_terminal_qr(){
+ local mode=${1:-compact}
+ if [[ $mode == large ]]; then
+  qrencode -t ANSI -m 4
+ else
+  qrencode -t UTF8 -m 4
+ fi
+}
+node_display_uri(){
+ if [[ -t 1 ]]; then
+  printf '%s\n' "$1" | fold -w "$(ui_width)"
+ else
+  printf '%s\n' "$1"
+ fi
+}
 # QR content is piped via stdin; never contact a remote QR service.
 node_qr_need(){
  command -v qrencode >/dev/null && return 0
@@ -990,7 +1034,7 @@ node_show_links() (
  trap '[[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
  node_links "$tag" > "$w/links" || exit 1
  [[ -s $w/links ]] || { err '没有可导出的分享链接（本地监听或协议不支持）'; exit 1; }
- if [[ $mode == qr || $mode == both || $mode == png ]]; then node_qr_need || exit 1; fi
+ if [[ $mode == qr || $mode == both || $mode == png || $mode == large ]]; then node_qr_need || exit 1; fi
  if [[ $mode == png ]]; then
   out=$(mktemp -d /root/sb-node-qr.XXXXXX) || exit 1
  fi
@@ -1001,15 +1045,42 @@ node_show_links() (
   ui_separator
   printf '节点链接 %02d\n' "$n"
   case $mode in
-   links) printf '%s\n' "$link";;
-   both) printf '%s\n' "$link"; printf '%s' "$link" | qrencode -t ANSIUTF8 -m 4 || exit 1;;
-   qr) printf '%s' "$link" | qrencode -t ANSIUTF8 -m 4 || exit 1;;
+   links) node_display_uri "$link";;
+   both) node_display_uri "$link"; printf '\n╭─ 节点二维码 · QR CODE\n'; printf '%s' "$link" | node_terminal_qr || exit 1;;
+   qr) printf '%s' "$link" | node_terminal_qr || exit 1;;
+   large) printf '%s' "$link" | node_terminal_qr large || exit 1;;
    png) printf '%s' "$link" | qrencode -t PNG -s 8 -m 4 -o "$out/node-$n.png" || { err "PNG 生成失败，已生成文件位于 $out"; exit 1; }; chmod 600 "$out/node-$n.png" || exit 1;;
   esac
  done < "$w/links"
  ((n>0)) || { err '没有支持二维码的链接'; exit 1; }
  [[ $mode != png ]] || msg OK "二维码保存在 $out（包含认证信息，请勿公开）"
 )
+node_detail_menu(){
+ local tag=$1 n
+ while true; do
+  ui_menu_title '节点详细信息'
+  node_overview "$tag" || return 1
+  ui_separator
+  columns '01 完整分享链接|02 紧凑二维码|03 链接与二维码' '04 放大二维码|05 显示完整认证信息|06 导出二维码 PNG'
+  columns '00 返回' ''
+  read -rp "$(ui_prompt '请选择操作：')" n || return
+  case $n in
+   0|00) return;;
+   1|01|2|02|3|03|4|04|5|05|6|06)
+    confirm '显示或导出完整认证信息，继续？' || continue
+    case $n in
+     1|01) node_show_links "$tag" links;;
+     2|02) node_show_links "$tag" qr;;
+     3|03) node_show_links "$tag" both;;
+     4|04) node_show_links "$tag" large;;
+     5|05) info "$tag";;
+     6|06) node_show_links "$tag" png;;
+    esac;;
+   *) err '无效选项';;
+  esac
+  ui_pause || return
+ done
+}
 node_info_menu(){
  local n t path
  while true; do
@@ -1018,11 +1089,12 @@ node_info_menu(){
   ui_separator; columns '00 返回' ''; ui_separator
   read -rp "$(ui_prompt '请选择操作：')" n || return
   case $n in
-   1|01) confirm '显示全部节点认证信息？' && info;;
-   2|02) t=$(select_inbound '节点' '') && confirm '显示该节点认证信息？' && info "$t";;
+   1|01) node_overview;;
+   2|02) t=$(select_inbound '节点' '') && node_detail_menu "$t"; continue;;
    3|03|4|04|5|05|6|06)
     t=$(select_inbound '节点' '') || continue
     confirm '分享链接及二维码含完整认证信息，继续？' || continue
+    node_overview "$t"
     case $n in 3|03) node_show_links "$t" links;; 4|04) node_show_links "$t" qr;; 5|05) node_show_links "$t" both;; 6|06) node_show_links "$t" png;; esac;;
    7|07)
     t=$(select_inbound '节点' '') || continue
