@@ -2,7 +2,7 @@
 
 面向 Debian / Ubuntu 的 sing-box 部署、节点管理、智能分流及维护工具。支持单 VPS、双 VPS 和多落地出站架构，不限制服务器所在地区。
 
-**当前版本：v2.4.3** · 目标核心版本：sing-box 1.14.x · Bash / systemd
+**当前版本：v2.4.4** · 目标核心版本：sing-box 1.14.x · Bash / systemd
 
 ## 功能
 
@@ -497,3 +497,7 @@ AnyTLS/HY2 可补充 Base64 SPKI SHA256 公钥指纹；若链接关闭证书验�
 ## v2.4.3 稳定性与测试增强
 
 证书菜单15–18支持独立证书续期绑定、查看、解除及 Certbot staging 模拟续期。已有独立副本需手动绑定，并启用菜单10定时器；自动部署要求相同SPKI、有效证书、匹配私钥及所有引用入站SNI，失败尝试回滚。出站11 UDP DNS 测试、12 综合测试，使用隔离 SOCKS5 UDP ASSOCIATE 与公开 DNS 服务器；不验证UDP吞吐或UDP出口IP。系统维护06–08为 Bash 语法、核心配置、分享链接解析检查。快捷命令 `sb syntax-check`、`sb core-check`、`sb uri-test`、`sb udp-test TAG`。新增 GitHub Actions 与 tests/core-smoke.sh，固定核心1.14.5执行样例配置检查。CI结果尚未确认，第三方客户端互通及VPS实测仍待执行。
+
+## v2.4.4 测试体系优化
+
+UDP DNS 探测默认每目标3次，可用 `sb udp-test TAG 1–20` 指定次数，显示每目标成功率、失败率、最小/平均/最大及中位延迟；任一请求失败返回非零。每次样本独立 SOCKS 会话，不是持续传输性能测试。CI 将 Bash、URI 与核心验证拆分，核心矩阵 amd64/arm64 关闭 fail-fast，动态查询官方稳定发行版及对应资产。新增本机 SOCKS5 双核心 TCP/UDP echo 测试，不依赖公网目标。v2.4.3 已由用户在 ARM64/1.14.6 验证语法、生产配置、7条 URI 及 direct/relay-tw UDP DNS 各2/2；v2.4.4 CI 与实机结果尚未确认，其他协议互通、第三方客户端及 ACME 回滚自动测试仍待完善。
