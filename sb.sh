@@ -577,7 +577,7 @@ make_vless(){
  local f=$1 host=$2 p=$3 old=$4 uuid flow security sni pub sid fp prior='{}' default_security=reality
  if [[ -f $old ]] && jq -e '.type=="vless"' "$old" >/dev/null; then
   prior=$(cat "$old") || return 1
-  if jq -e '.transport != null and .transport.type != "tcp"' <<< "$prior" >/dev/null; then err '现有 VLESS 非 TCP 传输暂不支持编辑'; return 1; fi
+  if jq -e '.transport != null and .transport.type != "tcp" and .transport.type != "ws"' <<< "$prior" >/dev/null; then err '现有 VLESS 传输暂不支持编辑'; return 1; fi
   if jq -e '.tls.enabled==true and .tls.reality.enabled!=true' <<< "$prior" >/dev/null; then default_security=tls; fi
  fi
  uuid=$(secret 'VLESS UUID（编辑同协议时回车保留）') || return 1
@@ -585,10 +585,13 @@ make_vless(){
  [[ $uuid =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]] || { err 'UUID 格式不正确'; return 1; }
  security=$(ask '安全类型 reality/tls' "$default_security") || return 1
  case $security in reality|tls) ;; *) err '安全类型不支持'; return 1;; esac
- local default_flow=none
+ local default_flow=none transport ws_path ws_host pin_key
+ transport=$(choose_existing 'VLESS 传输' "$(jq -r '.transport.type//"tcp"' <<< "$prior")" $'tcp\nws') || return 1
+ [[ $security != reality || $transport == tcp ]] || { err 'REALITY 仅支持 TCP'; return 1; }
  [[ $security == reality ]] && default_flow=xtls-rprx-vision
  flow=$(ask 'Flow xtls-rprx-vision/none' "$(jq -r --arg d "$default_flow" 'if has("flow") then (if .flow=="" then "none" else .flow end) else $d end' <<< "$prior")") || return 1
  case $flow in none) flow='';; xtls-rprx-vision) ;; *) err 'Flow 不支持'; return 1;; esac
+ [[ $transport != ws || -z $flow ]] || { err 'WS 不支持 Vision'; return 1; }
  sni=$(ask 'TLS SNI / server_name' "$(jq -r '.tls.server_name // ""' <<< "$prior")") || return 1
  [[ -n $sni ]] || { err 'SNI 必填'; return 1; }
  if [[ $security == reality ]]; then
@@ -601,7 +604,16 @@ make_vless(){
   [[ -n $fp ]] || return 1
   jq -n --arg h "$host" --argjson p "$p" --arg id "$uuid" --arg flow "$flow" --arg s "$sni" --arg k "$pub" --arg sid "$sid" --arg fp "$fp" '{type:"vless",tag:"relay-out",server:$h,server_port:$p,uuid:$id,flow:$flow,domain_resolver:{server:"local-dns",strategy:"ipv4_only"},tls:{enabled:true,server_name:$s,utls:{enabled:true,fingerprint:$fp},reality:{enabled:true,public_key:$k,short_id:$sid}}}' > "$f"
  else
-  jq -n --arg h "$host" --argjson p "$p" --arg id "$uuid" --arg flow "$flow" --arg s "$sni" '{type:"vless",tag:"relay-out",server:$h,server_port:$p,uuid:$id,flow:$flow,domain_resolver:{server:"local-dns",strategy:"ipv4_only"},tls:{enabled:true,server_name:$s,insecure:false}}' > "$f"
+  pin_key=$(ask 'TLS SPKI（公信证书可留空，none 清除）' "$(jq -r '.tls.certificate_public_key_sha256[0]//""' <<< "$prior")") || return 1
+  [[ $pin_key != none ]] || pin_key=''
+  [[ -z $pin_key || $pin_key =~ ^[A-Za-z0-9+/]{43}=$ ]] || return 1
+  ws_path=''; ws_host=''
+  if [[ $transport == ws ]]; then
+   ws_path=$(ask 'WebSocket Path' "$(jq -r '.transport.path//"/ws"' <<< "$prior")") || return 1
+   ws_host=$(ask 'WebSocket Host（可选）' "$(jq -r '.transport.headers.Host//""' <<< "$prior")") || return 1
+   [[ $ws_path == /* ]] || return 1
+  fi
+  jq -n --arg h "$host" --argjson p "$p" --arg id "$uuid" --arg flow "$flow" --arg s "$sni" --arg pin "$pin_key" --arg tr "$transport" --arg path "$ws_path" --arg wh "$ws_host" '{type:"vless",tag:"relay-out",server:$h,server_port:$p,uuid:$id,flow:$flow,domain_resolver:{server:"local-dns",strategy:"ipv4_only"},tls:({enabled:true,server_name:$s,insecure:false}+(if $pin=="" then {} else {certificate_public_key_sha256:[$pin]} end))}+(if $tr=="ws" then {transport:({type:"ws",path:$path}+(if $wh=="" then {} else {headers:{Host:$wh}} end))} else {} end)' > "$f"
  fi
 }
 make_snell(){
@@ -660,8 +672,8 @@ add_snell() (
 make_relay(){
  local f=$1 type host p pw sni key method old=${2:-} default=anytls
  [[ -f $old ]] && default=$(jq -r '.type' "$old")
- type=$(ask '协议 anytls/shadowsocks/hysteria2/vless/snell' "$default") || return 1
- case $type in anytls) p=59007;; shadowsocks) p=18834;; hysteria2) p=21196;; vless) p=443;; snell) p=8443;; *) err '协议错误'; return 1;; esac
+ type=$(choose_existing '出站协议' "$default" $'anytls\nshadowsocks\nhysteria2\nvless\nsnell\ntrojan\ntuic\nsocks\nhttp') || return 1
+ case $type in anytls) p=59007;; shadowsocks) p=18834;; hysteria2) p=21196;; vless) p=443;; snell) p=8443;; trojan|tuic) p=443;; socks) p=1080;; http) p=8080;; *) err '协议错误'; return 1;; esac
  host=$(ask '落地公网域名/IP' "$( [[ -f $old ]] && jq -r '.server' "$old" || echo landing.example.com )") || return 1
  if [[ -f $old && $(jq -r '.type' "$old") == "$type" ]]; then p=$(jq -r '.server_port' "$old"); fi
  p=$(ask '公网端口' "$p") || return 1; port "$p" || { err '公网端口无效'; return 1; }; p=$((10#$p))
@@ -674,6 +686,13 @@ make_relay(){
   return $?
  fi
  pw=$(secret '中转密码（同协议回车保留）') || return 1; if [[ -z $pw && -f $old && $(jq -r '.type' "$old") == "$type" ]]; then pw=$(jq -r '.password' "$old"); fi; [[ -n $pw ]] || { err '中转密码不能为空'; return 1; }
+ if [[ $type == socks || $type == http ]]; then
+  local username
+  username=$(ask '代理用户名' "$( [[ -f $old ]] && jq -r '.username//""' "$old" || : )") || return 1
+  [[ -n $username ]] || return 1
+  jq -n --arg t "$type" --arg h "$host" --argjson p "$p" --arg u "$username" --arg pw "$pw" '{type:$t,tag:"relay-out",server:$h,server_port:$p,username:$u,password:$pw}+(if $t=="socks" then {version:"5"} else {} end)' > "$f"
+  return $?
+ fi
  if [[ $type == shadowsocks ]]; then
  method=$(ask '加密算法' "$( [[ -f $old ]] && jq -r '.method // "2022-blake3-aes-128-gcm"' "$old" || echo 2022-blake3-aes-128-gcm )") || return 1; jq -n --arg h "$host" --argjson p "$p" --arg pw "$pw" --arg m "$method" '{type:"shadowsocks",tag:"relay-out",server:$h,server_port:$p,password:$pw,method:$m,domain_resolver:{server:"local-dns",strategy:"ipv4_only"}}' > "$f"
  else
@@ -685,6 +704,14 @@ make_relay(){
  [[ $key != none ]] || key=''
  [[ -z $key || $key =~ ^[A-Za-z0-9+/]{43}=$ ]] || { err '指纹格式不正确'; return 1; }
  jq -n --arg t "$type" --arg h "$host" --argjson p "$p" --arg pw "$pw" --arg s "$sni" --arg k "$key" '{type:$t,tag:"relay-out",server:$h,server_port:$p,password:$pw,domain_resolver:{server:"local-dns",strategy:"ipv4_only"},tls:({enabled:true,server_name:$s,insecure:false}+(if $k=="" then {} else {certificate_public_key_sha256:[$k]} end))}' > "$f" || return 1
+ if [[ $type == tuic ]]; then
+  local id cc tmp
+  id=$(ask 'TUIC UUID' "$( [[ -f $old ]] && jq -r '.uuid//""' "$old" || : )") || return 1
+  [[ $id =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]] || { err 'UUID 无效'; return 1; }
+  cc=$(choose_existing '拥塞控制' "$( [[ -f $old ]] && jq -r '.congestion_control//"bbr"' "$old" || echo bbr )" $'bbr\ncubic\nnew_reno') || return 1
+  tmp=$(mktemp) || return 1
+  jq --arg id "$id" --arg cc "$cc" '.uuid=$id|.congestion_control=$cc|.tls.alpn=["h3"]' "$f" > "$tmp" && mv "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+ fi
  if [[ $type == hysteria2 ]]; then
  local obfs tmp; obfs=$(secret 'Salamander 混淆密码（无则回车，同协议保留旧值）'); if [[ -z $obfs && -f $old && $(jq -r '.type' "$old") == hysteria2 ]]; then obfs=$(jq -r '.obfs.password // ""' "$old"); fi; if [[ -n $obfs ]]; then tmp=$(mktemp); jq --arg pw "$obfs" '.obfs={type:"salamander",password:$pw}' "$f" > "$tmp" && mv "$tmp" "$f" || return 1; fi
  fi
@@ -962,7 +989,7 @@ monitor_live() (
  need journalctl python3 || exit 1
  case $kind in
  all) pattern='.';;
- anytls|hysteria2) pattern="inbound/$kind\\[";;
+ anytls|hysteria2|trojan|tuic|mixed|socks|http|snell|shadowsocks|vless) pattern="inbound/$kind\\[";;
  reality|argo)
   tags=$(jq -ce --arg k "$kind" '[.inbounds[]?|select(.type=="vless" and (if $k=="reality" then .tls.reality.enabled==true else .tag=="argo-vless-in" end))|.tag]' "$C" 2>/dev/null) || { err '无法读取入站配置'; exit 1; }
   [[ $tags != '[]' ]] || { err '未配置对应入站'; exit 1; }
@@ -976,6 +1003,14 @@ monitor_live() (
  echo '按 Ctrl+C 返回；仅显示匹配的日志，不代表实际流量字节。'
  if [[ $kind != all ]]; then echo '提示：域名类别为关键词匹配，可能遗漏或误匹配；协议筛选仅显示对应入站日志。'; fi
  journalctl -u sing-box.service -n 0 -f -o cat | grep --line-buffered -Ei -- "$pattern"
+)
+monitor_tag() (
+ trap 'exit 0' INT
+ local tag pattern
+ tag=$(select_inbound '监控入站' '') || exit 0
+ pattern=$(python3 -c 'import re,sys;print(r"inbound/[^[]+\["+re.escape(sys.argv[1])+r"\]")' "$tag") || exit 1
+ echo '按 Ctrl+C 返回；仅显示该入站日志'
+ journalctl -u sing-box.service -n 0 -f -o cat | grep --line-buffered -E -- "$pattern"
 )
 monitor_domains(){
  local mins=$1
@@ -1050,14 +1085,14 @@ monitor(){
   ui_menu_title '流量与连接监控'
   printf '服务：%s | 时间：%s\n' "$(systemctl is-active sing-box.service 2>/dev/null || :)" "$(date '+%F %T')"
   if [[ -s $C ]]; then jq -r '"入站："+([.inbounds[]?|"\(.type)[\(.tag)]:\(.listen_port//"-")"]|join(" / "))' "$C" 2>/dev/null || :; fi
-  columns '◆ 实时请求日志|01 全部代理日志|02 AnyTLS 流量|03 Hysteria2 流量|04 REALITY 流量|05 Argo 隧道流量|06 AI 流量|07 Crypto / Web3 流量|08 TikTok 流量' '◆ 连接与统计|09 最近1小时域名统计|10 最近24小时域名统计|11 自定义时间统计|12 AnyTLS TCP 连接|13 全部 TCP 连接|14 网卡实时速率|15 系统资源监控|16 安装辅助监控工具'
+  columns '◆ 实时请求日志|01 全部代理日志|02 AnyTLS 流量|03 Hysteria2 流量|04 REALITY 流量|05 Argo 隧道流量|06 AI 流量|07 Crypto / Web3 流量|08 TikTok 流量' '◆ 连接与统计|09 最近1小时域名统计|10 最近24小时域名统计|11 自定义时间统计|12 AnyTLS TCP 连接|13 全部 TCP 连接|14 网卡实时速率|15 系统资源监控|16 安装辅助监控工具|17 按入站标签监控'
   ui_separator
   echo '00 返回'
   read -rp "$(ui_prompt '请选择操作：')" n || return
   case $n in
    1|01) monitor_live all;; 2|02) monitor_live anytls;; 3|03) monitor_live hysteria2;; 4|04) monitor_live reality;; 5|05) monitor_live argo;; 6|06) monitor_live ai;; 7|07) monitor_live crypto;; 8|08) monitor_live tiktok;;
    9|09) monitor_domains 60;; 10) monitor_domains 1440;; 11) mins=$(ask '统计分钟数（1–10080）' 60) && monitor_domains "$mins";;
-   12) monitor_tcp anytls;; 13) monitor_tcp all;; 14) monitor_speed;; 15) monitor_resources;; 16) monitor_tools;; 0|00) return;; *) err '无效选项';;
+   12) monitor_tcp anytls;; 13) monitor_tcp all;; 14) monitor_speed;; 15) monitor_resources;; 16) monitor_tools;; 17) monitor_tag;; 0|00) return;; *) err '无效选项';;
   esac
   read -rp "$(ui_prompt '回车继续...')" _ || return
  done
@@ -1066,7 +1101,7 @@ monitor(){
 restore(){ local f; f=$(select_backup config); [[ -f $f/sing-box/config.json ]] || return 1; confirm '恢复 JSON（证书需与备份一致）?' && apply "$f/sing-box/config.json"; }
 change_port(){ local tag p; tag=$(select_inbound '修改监听端口的入站' anytls-in); jq -e --arg t "$tag" 'any(.inbounds[];.tag==$t)' "$C" >/dev/null || return 1; p=$(ask '内部监听端口' ''); port "$p" || return 1; edit --arg t "$tag" --argjson p "$((10#$p))" '(.inbounds[]|select(.tag==$t)|.listen_port)=$p'; }
 ntp(){ case $(virt) in podman|docker|lxc|openvz|container*) echo '容器时间由宿主机管理'; date -u;; *) local existed=0; dpkg-query -W -f='${db:Status-Status}' systemd-timesyncd 2>/dev/null | grep -qx installed && existed=1; apt-get install -y systemd-timesyncd || return 1; if (( ! existed )); then install -d -m 700 /var/lib/sb-manager && touch /var/lib/sb-manager/timesyncd-installed || return 1; fi; systemctl enable --now systemd-timesyncd; timedatectl status;; esac; }
-diagnose(){ cat /etc/os-release; virt; date -u; sing-box version; systemctl status sing-box --no-pager; ss -lntup; df -h /; jq '.outbounds[]|select(.type=="anytls" or .type=="shadowsocks" or .type=="hysteria2" or .type=="vless" or .type=="snell")|del(.password,.obfs.password,.uuid,.psk,.userkey)' "$C"; journalctl -u sing-box -n 20 --no-pager; }
+diagnose(){ cat /etc/os-release; virt; date -u; sing-box version; systemctl status sing-box --no-pager; ss -lntup; df -h /; jq '.outbounds[]|select(.type=="anytls" or .type=="shadowsocks" or .type=="hysteria2" or .type=="vless" or .type=="snell" or .type=="trojan" or .type=="tuic" or .type=="socks" or .type=="http")|del(.password,.obfs.password,.uuid,.psk,.userkey)' "$C"; journalctl -u sing-box -n 20 --no-pager; }
 tls_target(){ local t; t=$(ask 'REALITY目标域名' www.apple.com); timeout 10 openssl s_client -connect "$t:443" -servername "$t" -tls1_3 -brief </dev/null; if confirm '修改 REALITY 目标?'; then edit --arg t "$t" '(.inbounds[]|select(.tag=="vless-reality-in")|.tls.server_name)=$t|(.inbounds[]|select(.tag=="vless-reality-in")|.tls.reality.handshake.server)=$t'; fi; }
 foreground() ( confirm '停止正式服务并前台调试?' || exit 0; local active=0; systemctl is-active --quiet sing-box && active=1; trap '((active==0)) || systemctl start sing-box' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; systemctl stop sing-box && sing-box run -D "$D" -c "$C"; )
 disk(){ df -h /; du -sh /var/log/journal /var/cache/apt /usr/lib/modules /boot /var/lib/apt/lists 2>/dev/null; }
@@ -1165,7 +1200,7 @@ init_menu(){ local n; ui_menu_title '初始化 sing-box 服务'; columns '01 独
 proxy_list(){ jq -r '.outbounds[]|[.tag,.type,(.server // "-"),(.server_port // "-")]|@tsv' "$C"; }
 select_proxy(){
  local rows
- rows=$(jq -r '.outbounds[]|select(.type=="anytls" or .type=="shadowsocks" or .type=="hysteria2" or .type=="vless" or .type=="snell" or .type=="direct")|[.tag,.type,(.server//"-"),(.server_port//"-")]|@tsv' "$C") || return 1
+ rows=$(jq -r '.outbounds[]|select(.type=="anytls" or .type=="shadowsocks" or .type=="hysteria2" or .type=="vless" or .type=="snell" or .type=="trojan" or .type=="tuic" or .type=="socks" or .type=="http" or .type=="direct")|[.tag,.type,(.server//"-"),(.server_port//"-")]|@tsv' "$C") || return 1
  choose_existing '出站' "${1:-relay-out}" "$rows"
 }
 proxy_test() ( local t=$1 w; w=$(mktemp -d) || exit 1; trap 'rm -rf "$w"' EXIT; jq -e --arg t "$t" '.outbounds[]|select(.tag==$t)' "$C" > "$w/o" || exit 1; if jq -e 'has("detour")' "$w/o" >/dev/null; then err '链式 detour 出站暂不支持独立测试'; exit 1; fi; jq 'if .server then .domain_resolver={server:"local-dns",strategy:"ipv4_only"} else . end' "$w/o" > "$w/test" || exit 1; probe "$w/test" "${2:-}"; )
@@ -1245,7 +1280,7 @@ def parse(raw,tag):
  check(0<len(raw)<=16384 and not re.search(r"\s",raw),"请输入单条完整分享链接")
  scheme,sep,body=raw.partition("://")
  scheme=scheme.lower()
- check(sep and scheme in ("vless","anytls","hy2","hysteria2","ss"),"不支持的分享链接协议")
+ check(sep and scheme in ("vless","anytls","hy2","hysteria2","ss","trojan","tuic","socks5","http"),"不支持的分享链接协议")
  if scheme=="ss" and "@" not in body.split("#",1)[0].split("?",1)[0]:
   check("?" not in body.split("#",1)[0],"旧式 SS 链接不支持扩展参数")
   raw="ss://"+b64(unquote(body.split("#",1)[0])).decode()
@@ -1264,7 +1299,7 @@ def parse(raw,tag):
  check(x.path in ("","/"),"不支持此链接路径")
  user=unquote(x.username or "")
  pw=user+(":"+unquote(x.password) if x.password is not None else "")
- o={"type":{"hy2":"hysteria2","ss":"shadowsocks"}.get(scheme,scheme),"tag":tag,"server":host,"server_port":port,"domain_resolver":{"server":"local-dns","strategy":"ipv4_only"}}
+ o={"type":{"hy2":"hysteria2","ss":"shadowsocks","socks5":"socks"}.get(scheme,scheme),"tag":tag,"server":host,"server_port":port,"domain_resolver":{"server":"local-dns","strategy":"ipv4_only"}}
  def tls():
   sni=g("sni"); peer=g("peer")
   check(not(sni and peer and sni!=peer),"SNI 参数冲突")
@@ -1279,7 +1314,7 @@ def parse(raw,tag):
   if g("alpn"): t["alpn"]=g("alpn").split(",")
   return t
  if scheme=="vless":
-  only("encryption security type flow sni peer fp pbk sid spx headerType alpn insecure allowInsecure host path")
+  only("encryption security type flow sni peer fp pbk sid spx headerType alpn insecure allowInsecure host path pinSHA256 certificate_public_key_sha256")
   check(x.password is None,"VLESS 用户信息无效")
   o["uuid"]=str(uuid.UUID(user))
   check(g("encryption","none")=="none","不支持 VLESS 加密扩展")
@@ -1312,6 +1347,31 @@ def parse(raw,tag):
    check(not any(g(k) for k in ("pbk","sid","spx")),"TLS 链接包含 REALITY 参数")
    if g("fp"): t["utls"]={"enabled":True,"fingerprint":g("fp")}
   o["tls"]=t
+ elif scheme in ("trojan","tuic"):
+  only("sni peer insecure allowInsecure pinSHA256 certificate_public_key_sha256 alpn security type congestion_control congestionControl udp_relay_mode")
+  check(g("security") in ("","tls"),"仅支持 TLS")
+  check(g("type") in (("","tcp","raw") if scheme=="trojan" else ("","udp","quic")),"传输类型不支持")
+  o["tls"]=tls()
+  if scheme=="trojan":
+   check(pw,"缺少密码")
+   check(not any(g(k) for k in ("congestion_control","congestionControl","udp_relay_mode")),"Trojan 不支持 TUIC 参数")
+   o["password"]=pw
+  else:
+   check(x.password is not None and unquote(x.password),"TUIC 缺少密码")
+   o["uuid"]=str(uuid.UUID(user)); o["password"]=unquote(x.password)
+   cc=g("congestion_control") or g("congestionControl")
+   check(not(g("congestion_control") and g("congestionControl") and g("congestion_control")!=g("congestionControl")),"拥塞控制参数冲突")
+   if cc:
+    check(cc in ("bbr","cubic","new_reno"),"不支持的拥塞控制")
+    o["congestion_control"]=cc
+   if g("udp_relay_mode"):
+    check(g("udp_relay_mode") in ("native","quic"),"不支持的 UDP 转发模式")
+    o["udp_relay_mode"]=g("udp_relay_mode")
+ elif scheme in ("socks5","http"):
+  only("")
+  check(user and x.password is not None and unquote(x.password),"需要用户名和密码")
+  o.update(username=user,password=unquote(x.password))
+  if scheme=="socks5": o["version"]="5"
  elif scheme in ("anytls","hy2","hysteria2"):
   only("sni peer insecure allowInsecure pinSHA256 certificate_public_key_sha256 alpn obfs obfs-password fp type security headerType")
   check(pw,"缺少节点密码")
@@ -1400,7 +1460,7 @@ try:
  if t=="shadowsocks":
   auth=base64.urlsafe_b64encode((o["method"]+":"+o["password"]).encode()).decode().rstrip("=")
   scheme="ss"
- elif t in ("vless","anytls","hysteria2"):
+ elif t in ("vless","anytls","hysteria2","trojan","tuic"):
   tls=o["tls"]
   if not tls.get("enabled"): raise ValueError()
   if tls.get("server_name"): q["sni"]=tls["server_name"]
@@ -1408,11 +1468,15 @@ try:
   if tls.get("alpn"): q["alpn"]=",".join(tls["alpn"])
   pins=tls.get("certificate_public_key_sha256",[])
   if pins:
-   if len(pins)!=1 or t=="vless": raise ValueError()
+   if len(pins)!=1: raise ValueError()
    q["certificate_public_key_sha256"]=pins[0]
   if t=="vless":
    auth=quote(o["uuid"],safe=""); scheme="vless"
    q.update(encryption="none",type="tcp",security="tls")
+   tr=o.get("transport") or {}
+   if tr.get("type")=="ws":
+    q["type"]="ws"; q["path"]=tr.get("path","/")
+    if tr.get("headers",{}).get("Host"): q["host"]=tr["headers"]["Host"]
    if o.get("flow"): q["flow"]=o["flow"]
    utls=tls.get("utls",{})
    if utls.get("enabled"): q["fp"]=utls.get("fingerprint","chrome")
@@ -1421,8 +1485,16 @@ try:
     q.update(security="reality",pbk=r["public_key"],sid=r.get("short_id",""),fp=utls.get("fingerprint","chrome"))
   else:
    auth=quote(o["password"],safe=""); scheme=t
+   if t=="tuic":
+    auth=quote(o["uuid"],safe="")+":"+auth
+    for k in ("congestion_control","udp_relay_mode"):
+     if k in o: q[k]=o[k]
    if t=="hysteria2" and o.get("obfs"):
     q["obfs"]=o["obfs"]["type"]; q["obfs-password"]=o["obfs"]["password"]
+ elif t in ("socks","http"):
+  if t=="socks" and o.get("version","5")!="5": raise ValueError()
+  scheme="socks5" if t=="socks" else "http"
+  auth=quote(o["username"],safe="")+":"+quote(o["password"],safe="")
  else: raise ValueError()
  print(scheme+"://"+auth+"@"+host+":"+str(port)+("?" + urlencode(q) if q else "")+"#"+tag)
 except Exception: sys.exit(1)
@@ -1697,7 +1769,7 @@ sing-box Manager v$VERSION
   sb self-update
 HELP
 }
-proxy_menu(){ local n t; [[ -s $C ]] || return 1; while true; do ui_menu_title '出站节点管理'; proxy_list; columns '01 查看出站详情|02 添加出站|03 修改出站|04 删除出站' '05 测试指定出站|06 设置默认出站|07 测试全部出站|08 分享链接导入|09 导出出站节点|10 中转测试|00 返回'; read -rp "$(ui_prompt '请选择操作：')" n || return; case $n in 1|01) t=$(select_proxy) && jq --arg t "$t" '.outbounds[]|select(.tag==$t)|del(.password,.obfs.password,.uuid,.psk,.userkey)' "$C";; 2|02) proxy_change add;; 3|03) proxy_change edit;; 4|04) proxy_delete;; 5|05) t=$(select_proxy) && proxy_test "$t";; 6|06) set_final;; 7|07) while IFS= read -r t; do echo "==== $t ===="; proxy_test "$t" || echo '[FAIL]'; done < <(jq -r '.outbounds[]|select(.type=="direct" or .type=="anytls" or .type=="hysteria2" or .type=="shadowsocks" or .type=="vless" or .type=="snell")|.tag' "$C");; 8|08) proxy_import;; 9|09) proxy_export;; 10) relay;; 0|00) return;; esac; ui_pause || return; done; }
+proxy_menu(){ local n t; [[ -s $C ]] || return 1; while true; do ui_menu_title '出站节点管理'; proxy_list; columns '01 查看出站详情|02 添加出站|03 修改出站|04 删除出站' '05 测试指定出站|06 设置默认出站|07 测试全部出站|08 分享链接导入|09 导出出站节点|10 中转测试|00 返回'; read -rp "$(ui_prompt '请选择操作：')" n || return; case $n in 1|01) t=$(select_proxy) && jq --arg t "$t" '.outbounds[]|select(.tag==$t)|del(.password,.obfs.password,.uuid,.psk,.userkey)' "$C";; 2|02) proxy_change add;; 3|03) proxy_change edit;; 4|04) proxy_delete;; 5|05) t=$(select_proxy) && proxy_test "$t";; 6|06) set_final;; 7|07) while IFS= read -r t; do echo "==== $t ===="; proxy_test "$t" || echo '[FAIL]'; done < <(jq -r '.outbounds[]|select(.type=="direct" or .type=="anytls" or .type=="hysteria2" or .type=="shadowsocks" or .type=="vless" or .type=="snell" or .type=="trojan" or .type=="tuic" or .type=="socks" or .type=="http")|.tag' "$C");; 8|08) proxy_import;; 9|09) proxy_export;; 10) relay;; 0|00) return;; esac; ui_pause || return; done; }
 # Store disabled rules and mode snapshots outside the native config.
 POLICY=/var/lib/sb-manager/sb-policy.json
 policy_migrate(){
@@ -1731,10 +1803,10 @@ smart_activate() (
  w=$(mktemp -d) || exit 1
  trap '[[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
  if ! jq -e 'any(.outbounds[]?;.type=="direct" and .tag=="direct")' "$C" >/dev/null; then err '缺少 direct 直连出站'; exit 1; fi
- if ! jq -e 'any(.outbounds[]?;.type=="anytls" or .type=="shadowsocks" or .type=="hysteria2" or .type=="vless" or .type=="snell")' "$C" >/dev/null; then err '没有可用中转节点，请先通过出站管理添加'; exit 1; fi
+ if ! jq -e 'any(.outbounds[]?;.type=="anytls" or .type=="shadowsocks" or .type=="hysteria2" or .type=="vless" or .type=="snell" or .type=="trojan" or .type=="tuic" or .type=="socks" or .type=="http")' "$C" >/dev/null; then err '没有可用中转节点，请先通过出站管理添加'; exit 1; fi
  existing=$(smart_target 2>/dev/null) || existing=''
  default=$existing
- if [[ -z $default ]]; then default=$(jq -r '[.outbounds[]?|select(.type=="anytls" or .type=="shadowsocks" or .type=="hysteria2" or .type=="vless" or .type=="snell")][0].tag//empty' "$C"); fi
+ if [[ -z $default ]]; then default=$(jq -r '[.outbounds[]?|select(.type=="anytls" or .type=="shadowsocks" or .type=="hysteria2" or .type=="vless" or .type=="snell" or .type=="trojan" or .type=="tuic" or .type=="socks" or .type=="http")][0].tag//empty' "$C"); fi
  t=$(select_proxy "$default") || exit 1
  [[ $t != direct ]] || { err '智能分流需要选择非 direct 中转节点'; exit 1; }
  rules > "$w/preset" || exit 1
@@ -1990,10 +2062,11 @@ inbound_add() (
 
 # Import a single local native inbound; reject unauthenticated proxy listeners.
 inbound_import() (
- local w path tag type p
+ w=''
+ local path tag type p
  umask 077
  w=$(mktemp -d) || exit 1
- trap 'rm -rf -- "$w"' EXIT
+ trap '[[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
  path=$(ask '原生入站 JSON 文件路径' '') || exit 1
  [[ -f $path ]] || { err '文件不存在'; exit 1; }
  jq -e 'if has("inbounds") then .inbounds|select(length==1)|.[0] else . end|select(type=="object" and (.tag|type=="string") and (.listen_port|type=="number"))' "$path" > "$w/node" || { err '仅支持单个入站对象'; exit 1; }
