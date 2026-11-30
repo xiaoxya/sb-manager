@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.5
+VERSION=2.4.6
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -1852,7 +1852,11 @@ proxy_udp_test() (
  check "$w/config.json" || exit 1
  sing-box run -D "$w" -c "$w/config.json" > "$w/log" 2>&1 & pid=$!
  sleep 2; kill -0 "$pid" 2>/dev/null || { err '临时核心启动失败'; exit 1; }
- python3 - "$p" "$count" "$mode" <<'PYUDP'
+ local report_color=0 report_width
+ ui_color && report_color=1
+ report_width=$(ui_width)
+ ui_menu_title 'UDP 转发测试报告'
+ python3 - "$p" "$count" "$mode" "$tag" "$report_color" "$report_width" <<'PYUDP'
 import socket,struct,secrets,sys,time
 def exact(s,n):
  data=b""
@@ -1900,9 +1904,29 @@ def probe(u,dst):
 count=int(sys.argv[2]); mode=sys.argv[3]; total=0
 modes=("new","reuse") if mode=="both" else (mode,)
 errors=(OSError,ValueError,struct.error)
+color=sys.argv[5]=="1"
+width=max(1,min(100,int(sys.argv[6])))
+tag="".join(ch if ch.isprintable() else "?" for ch in sys.argv[4])
+def paint(s,c):
+ return "\033["+c+"m"+s+"\033[0m" if color else s
+def line():
+ print(paint("-"*width,"36"),flush=True)
+def field(label,value,c=""):
+ print("  "+label+"： "+(paint(value,c) if c else value),flush=True)
+def status(ok):
+ return paint("[PASS]" if ok else "[FAIL]","1;32" if ok else "1;31")
+names={"new":"新建会话","reuse":"复用会话","both":"会话对比"}
+targets={"1.1.1.1":"Cloudflare","8.8.8.8":"Google"}
+results={}
+field("出站节点",tag)
+field("测试模式",names[mode])
+field("每个目标测试次数",str(count))
 for kind in modes:
- print(f"==== {kind}: {'new SOCKS association per query' if kind=='new' else 'same SOCKS association per target'} ====",flush=True)
+ line()
+ print(paint("◆ "+kind.upper()+" — "+names[kind],"1;36"),flush=True)
  for dst in ("1.1.1.1","8.8.8.8"):
+  line()
+  print(paint("  DNS："+targets[dst]+"  "+dst+":53","1;34"),flush=True)
   samples=[]; previous=None; diffs=[]
   def sample(i,u=None):
    global previous
@@ -1913,26 +1937,47 @@ for kind in modes:
     samples.append(ms)
     if previous is not None: diffs.append(abs(ms-previous))
     previous=ms
-    print(f"[PASS] {dst}:53 #{i+1}/{count} {ms:.1f} ms",flush=True)
+    print(f"  {status(True)}  第 {i+1:02d}/{count:02d} 次    {ms:8.1f} ms",flush=True)
    except errors as e:
     previous=None
-    print(f"[FAIL] {dst}:53 #{i+1}/{count}: {e}",flush=True)
+    print(f"  {status(False)}  第 {i+1:02d}/{count:02d} 次    {e}",flush=True)
    if i+1<count: time.sleep(0.2)
   if kind=="reuse":
    try:
     with session() as sock:
      for i in range(count): sample(i,sock)
-   except errors as e: print(f"[FAIL] {dst} association: {e}",flush=True)
+   except errors as e: print(f"  {status(False)}  会话建立失败：{e}",flush=True)
   else:
    for i in range(count): sample(i)
   total+=len(samples)
-  print(f"{dst}: success {len(samples)}/{count}; failure {(count-len(samples))*100/count:.1f}%")
+  print(paint("  ◆ 统计结果","1;36"),flush=True)
+  field("成功次数",f"{len(samples)}/{count}","1;32" if len(samples)==count else "1;31")
+  field("失败率",f"{(count-len(samples))*100/count:.1f}%","1;32" if len(samples)==count else "1;31")
+  avg=statistics.mean(samples) if samples else None
+  results[kind,dst]=(len(samples),avg)
   if samples:
    p95=sorted(samples)[math.ceil(.95*len(samples))-1]
-   print(f"  min/avg/max: {min(samples):.1f}/{statistics.mean(samples):.1f}/{max(samples):.1f} ms; median {statistics.median(samples):.1f} ms; P95 {p95:.1f} ms")
-   print("  adjacent RTT variation: "+(f"{statistics.mean(diffs):.1f} ms" if diffs else "N/A"))
+   for label,value in (("最低延迟",min(samples)),("平均延迟",avg),("最高延迟",max(samples)),("中位延迟",statistics.median(samples)),("P95 延迟",p95)):
+    field(label,f"{value:.1f} ms")
+   field("RTT 波动",f"{statistics.mean(diffs):.1f} ms" if diffs else "N/A")
+  else:
+   field("延迟统计","无有效样本")
 expected=2*count*len(modes)
-print(f"UDP DNS success: {total}/{expected}; association reuse does not guarantee remote TLS reuse; not throughput or egress IP")
+line()
+print(paint("◆ 测试汇总","1;36"),flush=True)
+if mode=="both":
+ for dst in targets:
+  field("DNS",targets[dst]+" "+dst)
+  for kind in modes:
+   n,avg=results[kind,dst]
+   field(names[kind],f"{n}/{count}  |  平均 "+(f"{avg:.1f} ms" if avg is not None else "N/A"))
+  a=results["new",dst][1]; b=results["reuse",dst][1]
+  if a is not None and b is not None and all(results[k,dst][0]==count for k in modes):
+   field("平均延迟差",f"{b-a:+.1f} ms（复用 - 新建）")
+line()
+field("测试结果",status(total==expected)+f"  {total}/{expected}")
+field("总失败率",f"{(expected-total)*100/expected:.1f}%")
+print("  注：SOCKS 会话复用不保证远端 TLS 复用；不代表吞吐或出口 IP。",flush=True)
 sys.exit(0 if total==expected else 1)
 PYUDP
  rc=$?
