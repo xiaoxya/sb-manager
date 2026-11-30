@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.3.4
+VERSION=2.3.5
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -783,7 +783,7 @@ route_test() (
  local p domain expect actual code before logs domains relay='' direct_label relay_label rc status i color=0 mode final detected selected geo direct_default='直连' relay_default='中转'
  [[ -s $C ]] || { err '请先初始化服务'; exit 1; }
  need python3 jq curl ss sing-box || exit 1
- relay=$(relay_tag 2>/dev/null) || relay=''
+ relay=$(smart_target 2>/dev/null) || relay=$(relay_tag 2>/dev/null) || relay=''
  final=$(jq -er '.route.final // .outbounds[0].tag' "$C") || exit 1
  # Infer only recognized configurations, never assume arbitrary rules are smart.
  detected=custom
@@ -1520,7 +1520,67 @@ policy_ready(){ policy_migrate || return 1; install -d -m 700 "${POLICY%/*}" || 
 policy_edit(){ local f; f=$(mktemp "${POLICY%/*}/.policy.XXXXXX") || return 1; if jq "$@" "$POLICY" > "$f"; then mv "$f" "$POLICY"; else rm -f "$f"; return 1; fi; }
 policy_normal(){ policy_ready && jq -e '.saved==null' "$POLICY" >/dev/null || { err '请先切回智能分流模式'; return 1; }; }
 rule_toggle(){ local i r; policy_normal || return 1; route_list; jq -r '.disabled|to_entries[]|"禁用索引 \(.key): \(.value.rule|tojson)"' "$POLICY"; local action; action=$(ask 'disable/enable' disable) || return 1; i=$(ask '规则索引' '') || return 1; [[ $i =~ ^(0|[1-9][0-9]{0,6})$ ]] || return 1; if [[ $action == disable ]]; then route_index "$i" || return 1; r=$(jq -c --argjson i "$i" '.route.rules[$i]' "$C") || return 1; jq -e '(.action=="sniff" or .action=="resolve" or .ip_is_private==true)|not' <<< "$r" >/dev/null || { err '基础规则不可禁用'; return 1; }; confirm '禁用规则?' || return 0; policy_edit --argjson r "$r" --argjson i "$i" '.disabled += [{rule:$r,index:$i}]' || return 1; if ! edit --argjson i "$i" 'del(.route.rules[$i])'; then policy_edit '.disabled |= .[:-1]'; return 1; fi; elif [[ $action == enable ]]; then r=$(jq -ce --argjson i "$i" '.disabled[$i]' "$POLICY") || return 1; confirm '恢复规则（请检查优先级）?' || return 0; edit --argjson r "$r" '.route.rules |= (.[:$r.index]+[$r.rule]+.[$r.index:])' && policy_edit --argjson i "$i" 'del(.disabled[$i])'; fi; }
-mode_switch(){ local m t snapshot; policy_ready || return 1; m=$(ask '模式 smart/direct/relay' smart) || return 1; case $m in smart) jq -e '.saved!=null' "$POLICY" >/dev/null || return 0; confirm '恢复原智能分流规则?' && edit --slurpfile p "$POLICY" '.route.rules=$p[0].saved.rules|.route.final=$p[0].saved.final' && policy_edit '.saved=null';; direct|relay) t=direct; [[ $m == direct ]] || { t=$(select_proxy) || return 1; [[ $t != direct ]] || return 1; }; confirm '切换全局模式（保留基础嗅探、解析及私网拒绝）?' || return 0; if jq -e '.saved==null' "$POLICY" >/dev/null; then snapshot=$(jq -c '.route|{rules,final}' "$C") || return 1; policy_edit --argjson r "$snapshot" '.saved=$r' || return 1; if ! edit --arg t "$t" '.route.rules |= map(select(.action=="sniff" or .action=="resolve" or (.ip_is_private==true and .action=="reject") or .=={"ip_version":6,"action":"reject","method":"default","no_drop":true}))|.route.final=$t'; then policy_edit '.saved=null'; return 1; fi; else edit --arg t "$t" '.route.final=$t'; fi;; *) err '无效模式';; esac; }
+# Recognize both legacy implicit route actions and explicit route actions.
+smart_target(){
+ jq -er '[.outbounds[]?|select(.type!="direct")|.tag] as $tags | [.route.rules[]?|select((.action//"route")=="route")|select(((.rule_set//[])|if type=="array" then index("geosite-ai")!=null else .=="geosite-ai" end) or ((.domain_suffix//[])|if type=="array" then index("chatgpt.com")!=null else .=="chatgpt.com" end))|.outbound|select(. as $t|$tags|index($t)!=null)]|unique|select(length==1)|.[0]' "$C"
+}
+smart_activate() (
+ w=''
+ local t default existing
+ w=$(mktemp -d) || exit 1
+ trap '[[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
+ if ! jq -e 'any(.outbounds[]?;.type=="direct" and .tag=="direct")' "$C" >/dev/null; then err '缺少 direct 直连出站'; exit 1; fi
+ if ! jq -e 'any(.outbounds[]?;.type=="anytls" or .type=="shadowsocks" or .type=="hysteria2" or .type=="vless" or .type=="snell")' "$C" >/dev/null; then err '没有可用中转节点，请先通过出站管理添加'; exit 1; fi
+ existing=$(smart_target 2>/dev/null) || existing=''
+ default=$existing
+ if [[ -z $default ]]; then default=$(jq -r '[.outbounds[]?|select(.type=="anytls" or .type=="shadowsocks" or .type=="hysteria2" or .type=="vless" or .type=="snell")][0].tag//empty' "$C"); fi
+ t=$(select_proxy "$default") || exit 1
+ [[ $t != direct ]] || { err '智能分流需要选择非 direct 中转节点'; exit 1; }
+ rules > "$w/preset" || exit 1
+ # Preserve custom rules, rule sets, DNS settings and the IPv6 reject rule.
+ # Insert the managed preset before the first non-foundation rule, after sniff/private rejects.
+ jq --arg t "$t" --slurpfile p "$w/preset" '
+  ($p[0].route.rules|map(select(.outbound=="relay-out")|.outbound=$t|.action="route")) as $new
+  | .http_clients=((.http_clients//[])|if any(.[];.tag=="rule-download") then . else .+[{tag:"rule-download"}] end)
+  | .route.default_http_client=(.route.default_http_client//"rule-download")
+  | .route.rule_set=((.route.rule_set//[]) as $old|$old+[$p[0].route.rule_set[]|select(.tag as $tag|all($old[];.tag!=$tag))])
+  | .route.rules=((.route.rules//[])|map(select(. as $r|all($new[];((del(.action,.outbound))!=($r|del(.action,.outbound))))))
+    | ([to_entries[]|select(.value.action!="sniff" and .value.action!="resolve" and .value.action!="reject")|.key][0]//length) as $i
+    | .[:$i]+$new+.[$i:])
+  | .route.final="direct"
+ ' "$C" > "$w/new" || { err '生成智能分流配置失败'; exit 1; }
+ echo "预设 AI / Crypto / Web3 / TikTok → $t；其他流量默认 direct（保留自定义规则）"
+ confirm '启用或更新预设智能分流（将重启 sing-box）?' || exit 0
+ apply "$w/new" || exit 1
+ msg OK "智能分流已应用，中转：$t，默认：direct"
+)
+mode_switch(){
+ local m t snapshot
+ policy_ready || return 1
+ m=$(ask '模式 smart/direct/relay' smart) || return 1
+ case $m in
+ smart)
+  if jq -e '.saved!=null' "$POLICY" >/dev/null; then
+   confirm '恢复切换前的分流规则?' || return 0
+   edit --slurpfile p "$POLICY" '.route.rules=$p[0].saved.rules|.route.final=$p[0].saved.final' && policy_edit '.saved=null' || return 1
+   msg OK '已恢复切换前的分流规则'
+   if [[ -n $(smart_target 2>/dev/null || :) ]]; then return 0; fi
+   echo '恢复的配置没有预设智能分流规则，可继续创建。'
+  fi
+  smart_activate;;
+ direct|relay)
+  t=direct
+  [[ $m == direct ]] || { t=$(select_proxy) || return 1; [[ $t != direct ]] || { err '请选择非直连出站'; return 1; }; }
+  confirm '切换全局模式（保留基础嗅探、解析及私网拒绝）?' || return 0
+  if jq -e '.saved==null' "$POLICY" >/dev/null; then
+   snapshot=$(jq -c '.route|{rules,final}' "$C") || return 1
+   policy_edit --argjson r "$snapshot" '.saved=$r' || return 1
+   if ! edit --arg t "$t" '.route.rules |= map(select(.action=="sniff" or .action=="resolve" or (.ip_is_private==true and .action=="reject") or .=={"ip_version":6,"action":"reject","method":"default","no_drop":true}))|.route.final=$t'; then policy_edit '.saved=null'; return 1; fi
+  else edit --arg t "$t" '.route.final=$t' || return 1; fi
+  msg OK "全局模式已切换，默认出站：$t";;
+ *) err '无效模式';;
+ esac
+}
 route_export(){ local f; policy_ready || return 1; f=$(ask '导出文件路径' "/root/sb-routing-$(date +%s).json") || return 1; [[ ! -e $f ]] || { err '文件已存在'; return 1; }; jq --slurpfile p "$POLICY" '{route:{rules:.route.rules,rule_set:(.route.rule_set // []),final:.route.final},policy:$p[0]}' "$C" > "$f" && echo "已导出 $f（规则 URL 可能包含令牌，请保密）"; }
 route_import(){ local f; policy_normal || return 1; f=$(ask '导入文件路径' '') || return 1; jq -e '.route.rules|type=="array"' "$f" >/dev/null || return 1; # only active rules imported; metadata is intentionally not imported
  confirm '替换当前活动分流规则及规则集？保留本机 DNS/出站，不导入禁用规则' || return 0; edit --slurpfile p "$f" '.route.rules=$p[0].route.rules|.route.rule_set=$p[0].route.rule_set|.route.final=$p[0].route.final'; }
@@ -2374,7 +2434,7 @@ manager_status(){
   count=$(jq -r '"入站：\(.inbounds//[]|length) / 出站：\(.outbounds//[]|length)"' "$C")
   final=$(jq -r '.route.final//"未设置"' "$C")
   mode='自定义'
-  if jq -e '(.route.rules//[])|all(.action!="route" and .action!="route-options")' "$C" >/dev/null; then
+  if jq -e '(.route.rules//[])|all((.action//"route")!="route" and .action!="route-options")' "$C" >/dev/null; then
    if [[ $final == direct ]]; then mode='全局直连'; elif [[ $final != 未设置 ]]; then mode='全局中转'; fi
   elif jq -e 'any(.route.rules[]?; ((.rule_set//[])|index("geosite-ai"))!=null or ((.domain_suffix//[])|index("chatgpt.com"))!=null)' "$C" >/dev/null 2>&1; then mode='智能分流/自定义'; fi
   dns=$(jq -r '(.dns.final//"默认") as $t|([.dns.servers[]?|select(.tag==$t)][0]//.dns.servers[0]//{})|[.type//"未知",.tag//""]|join(" ")' "$C")
