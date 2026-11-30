@@ -2310,6 +2310,10 @@ inbound_add() (
   esac
   sni=$(ask 'TLS SNI（证书覆盖的域名）' "$default_sni") || exit 1
   [[ $sni =~ ^[A-Za-z0-9.-]+$ ]] || { err 'SNI 无效'; exit 1; }
+  if [[ $business == business ]]; then
+   business_sni_check "$sni" "$biz_domains" || { err '业务目的域名不能作为业务节点的 TLS SNI；请使用自己拥有或获授权的独立域名'; exit 1; }
+   confirm "确认有权为 $sni 配置 TLS 服务？" || exit 0
+  fi
   if [[ $certsource != existing ]]; then
    cp="$w/fullchain.pem"; kp="$w/server.key"
    if [[ $certsource == self ]]; then
@@ -2375,6 +2379,7 @@ inbound_add() (
  jq --slurpfile n "$w/node" '.inbounds += $n' "$w/base" > "$w/new" || exit 1
  if [[ $business == business ]]; then
   business_rules_build "$w/new" "$tag" "$biz_domains" "$biz_target" > "$w/business" || exit 1
+  business_guard "$w/business" || { err '现有分流拒绝规则或业务专属规则的顺序不兼容，未部署'; exit 1; }
   mv "$w/business" "$w/new" || exit 1
  fi
  ui_menu_title '新入站配置确认'
@@ -2481,6 +2486,16 @@ PYBIZ
    ;;
  esac
 }
+business_sni_check(){
+ python3 - "$1" "$2" <<'PYBIZSNI'
+import json,sys
+sni=sys.argv[1].lower().rstrip(".")
+domains=json.loads(sys.argv[2])
+exact=set(domains.get("domain",[]))|{"maps.google.com"}
+suffix=set(domains.get("domain_suffix",[]))|{"douyin.com","grab.com","maps.google.com"}
+sys.exit(1 if sni in exact or any(sni==d or sni.endswith("."+d) for d in suffix) else 0)
+PYBIZSNI
+}
 business_target(){
  local rows
  rows=$(jq -r '.outbounds[]|select(.type!="block" and .type!="dns")|[.tag,.type]|@tsv' "$C") || return 1
@@ -2508,7 +2523,7 @@ business_rules_build(){
 # rules must follow the blocks. This is routing policy, not an anti-spoof ACL.
 business_guard(){
  jq -e '
-  [.inbounds[]?|.tag|select(startswith("sb-biz-"))] as $tags
+  [.inbounds[]?|(.tag//"")|select(startswith("sb-biz-"))] as $tags
   | (.route.rules//[]) as $r
   | all($tags[]; . as $t |
     [$r|to_entries[]|select(.value.inbound==[$t])] as $b |
@@ -2526,11 +2541,11 @@ business_guard(){
 }
 business_select(){
  local rows
- rows=$(jq -r '.inbounds[]?|select(.tag|startswith("sb-biz-"))|[.tag,.type,.listen_port]|@tsv' "$C") || return 1
+ rows=$(jq -r '.inbounds[]?|select((.tag//"")|startswith("sb-biz-"))|[.tag,.type,.listen_port]|@tsv' "$C") || return 1
  choose_existing '业务节点' '' "$rows"
 }
 business_list(){
- jq -r '.inbounds[]?|select(.tag|startswith("sb-biz-"))|[.tag,.type,.listen_port]|@tsv' "$C"
+ jq -r '.inbounds[]?|select((.tag//"")|startswith("sb-biz-"))|[.tag,.type,.listen_port]|@tsv' "$C"
 }
 business_domain_list(){
  local t=$1
