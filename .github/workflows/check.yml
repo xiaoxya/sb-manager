@@ -1,0 +1,27 @@
+name: Manager checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bash syntax
+        run: bash -n sb.sh
+      - name: URI parser regression
+        run: |
+          source ./sb.sh
+          manager_uri_test
+      - name: Install pinned core for smoke test
+        run: |
+          curl -fL --retry 2 https://github.com/SagerNet/sing-box/releases/download/v1.14.5/sing-box-1.14.5-linux-amd64.tar.gz -o /tmp/sb-core.tar.gz
+          tar -xzf /tmp/sb-core.tar.gz -C /tmp
+          sudo install -m 755 /tmp/sing-box-1.14.5-linux-amd64/sing-box /usr/local/bin/sing-box
+          sing-box version
+      - name: Core config smoke tests
+        run: bash tests/core-smoke.sh
