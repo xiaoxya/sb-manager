@@ -2,7 +2,7 @@
 
 面向 Debian / Ubuntu 的 sing-box 部署、节点管理、智能分流及维护工具。支持单 VPS、双 VPS 和多落地出站架构，不限制服务器所在地区。
 
-**当前版本：v2.3.4** · 目标核心版本：sing-box 1.14.x · Bash / systemd
+**当前版本：v2.3.5** · 目标核心版本：sing-box 1.14.x · Bash / systemd
 
 ## 功能
 
@@ -453,3 +453,7 @@ AnyTLS/HY2 可补充 Base64 SPKI SHA256 公钥指纹；若链接关闭证书验�
 ## v2.3.4 AnyTLS 分享链接兼容性修复
 
 支持 AnyTLS 分享链接的 `security=tls`、`headerType=none`、`type=tcp/raw`，允许空值或省略对应默认参数，拒绝不兼容的安全类型和非 none 的 headerType。Hysteria2 同样接受 TLS 和 none 声明，保留 UDP 类型校验。源码复核完成，未执行实际节点连接或 Bash 语法测试。
+
+## v2.3.5 智能分流首次启用修复
+
+分流模式 smart 不再仅依赖历史快照。没有快照时可选择现有中转出站并创建或更新 AI/Crypto/Web3/TikTok 预设分流，默认 direct，保留其他自定义规则、DNS、IPv6 拦截及已有规则集。存在快照时先确认恢复；分流测试优先识别预设规则实际引用的出站标签。应用需确认并沿用配置备份、校验、重启及回滚流程。尚未进行 Bash、jq 或 VPS 实机测试。
