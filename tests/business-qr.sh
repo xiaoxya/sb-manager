@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname "$0")/../sb.sh"
+set -euo pipefail
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+C="$tmp/config.json"
+META="$tmp/host"
+printf '%s\n' proxy.example.net > "$META"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+ -subj /CN=proxy.example.net -addext subjectAltName=DNS:proxy.example.net \
+ -keyout "$tmp/key.pem" -out "$tmp/cert.pem" >/dev/null 2>&1
+jq -n --arg c "$tmp/cert.pem" --arg k "$tmp/key.pem" '{
+ inbounds:[
+  {type:"anytls",tag:"ordinary",listen:"0.0.0.0",listen_port:23456,users:[{name:"client",password:"fixture-ordinary"}],tls:{enabled:true,server_name:"proxy.example.net",certificate_path:$c,key_path:$k}},
+  {type:"anytls",tag:"sb-biz-anytls",listen:"0.0.0.0",listen_port:23457,users:[{name:"client",password:"fixture-business"}],tls:{enabled:true,server_name:"proxy.example.net",certificate_path:$c,key_path:$k}}
+ ],
+ outbounds:[{type:"direct",tag:"direct"}],
+ route:{final:"direct",rules:[{action:"sniff"},{ip_is_private:true,action:"reject"}]}
+}' > "$C"
+business_domains_choose douyin | jq -e '.domain_suffix==["douyin.com"]'
+business_domains_choose maps | jq -e '.domain==["maps.google.com"]'
+business_domains_choose grab | jq -e '.domain_suffix==["grab.com"]'
+business_rules_build "$C" sb-biz-anytls '{"domain":["maps.google.com"],"domain_suffix":["douyin.com","grab.com"]}' direct > "$tmp/new"
+business_guard "$tmp/new"
+jq -e '.route.rules[3:]==[{action:"sniff"},{ip_is_private:true,action:"reject"}]' "$tmp/new" >/dev/null
+if business_sni_check 'maps.google.com' '{"domain":["maps.google.com"]}'; then echo '[FAIL] destination used as TLS SNI'; exit 1; fi
+jq 'del(.route.rules[2])' "$tmp/new" > "$tmp/bad"
+if business_guard "$tmp/bad"; then echo '[FAIL] missing reject rule'; exit 1; fi
+jq '.route.rules=[{action:"route",outbound:"direct",domain_suffix:["example.net"]}]+.route.rules' "$tmp/new" > "$tmp/bad-order"
+if business_guard "$tmp/bad-order"; then echo '[FAIL] generic route precedes scoped rules'; exit 1; fi
+jq '.route.rules += [{action:"reject",domain:["blocked.example"]}]' "$tmp/new" > "$tmp/bad-policy"
+if business_guard "$tmp/bad-policy"; then echo '[FAIL] incompatible reject ordering'; exit 1; fi
+jq '.inbounds += [(.inbounds[1]|.tag="sb-biz-second"|.listen_port=23458)]' "$tmp/new" > "$tmp/two"
+business_rules_build "$tmp/two" sb-biz-second '{"domain":["maps.google.com"]}' direct > "$tmp/two-built"
+business_guard "$tmp/two-built"
+echo '[PASS] business profiles and route consistency'
+mv "$tmp/new" "$C"
+node_links sb-biz-anytls > "$tmp/links"
+[[ $(wc -l < "$tmp/links") == 1 ]]
+grep -q 'fixture-business' "$tmp/links"
+if grep -q 'fixture-ordinary' "$tmp/links"; then echo '[FAIL] selected-node credential isolation'; exit 1; fi
+parse_share_link fixture < "$tmp/links" | jq -e '.type=="anytls" and .tls.insecure==false and (.tls.certificate_public_key_sha256|length)==1' >/dev/null
+node_show_links sb-biz-anytls both > "$tmp/terminal"
+grep -F -x -f "$tmp/links" "$tmp/terminal" >/dev/null
+printf '[PASS] local terminal QR and selected-node link\n'
+qrencode -t PNG -s 8 -m 4 -o "$tmp/qr.png" < "$tmp/links"
+python3 - "$tmp/qr.png" <<'PY'
+import pathlib,sys
+assert pathlib.Path(sys.argv[1]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+PY
+echo '[PASS] PNG encoder'
