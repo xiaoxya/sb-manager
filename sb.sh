@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.8
+VERSION=2.4.9
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -989,7 +989,8 @@ node_overview(){
 import json,sys
 def clean(v):
  return ''.join(c if c.isprintable() else '?' for c in str(v))
-for n in json.load(open(sys.argv[1])).get('inbounds',[]):
+config=json.load(open(sys.argv[1]))
+for n in config.get('inbounds',[]):
  if sys.argv[2] and n.get('tag')!=sys.argv[2]: continue
  t=n.get('type','-'); tls=n.get('tls') or {}; tr=n.get('transport') or {}
  print('╭─ 基础信息 · NODE INFO')
@@ -998,8 +999,26 @@ for n in json.load(open(sys.argv[1])).get('inbounds',[]):
  if n.get('method'): print('  加密方法 : '+clean(n['method']))
  if t in ('anytls','hysteria2') and not n.get('tag','').startswith('sb-biz-'):
   print('  注意：兼容分享链接可能跳过 TLS 证书验证。')
+ if n.get('tag','').startswith('sb-biz-'):
+  print('  节点类型 : 授权业务节点')
+  print('  证书策略 : 分享链接要求 SPKI 指纹验证')
+  rules=[r for r in config.get('route',{}).get('rules',[]) if r.get('inbound')==[n['tag']]]
+  routes=[r for r in rules if r.get('action')=='route']
+  print('  专属规则 : '+str(len(rules))+' 条（完整性见下方检查）')
+  for r in routes:
+   print('  业务出站 : '+clean(r.get('outbound','未设置')))
+   for key,label in [('domain','精确域名'),('domain_suffix','域名后缀')]:
+    for domain in r.get(key) or []: print('    '+label+' : '+clean(domain))
+  if not routes: print('  警告：未找到业务路由')
+  print('  业务分流不代表运营商免计费')
  print('╰─')
 PYNODE
+ local rc=$?
+ ((rc==0)) || return "$rc"
+ if [[ $tag == sb-biz-* ]]; then
+  if business_guard "$C"; then echo '  业务规则完整性（全局）：通过'; else echo '  业务规则完整性（全局）：未通过'; fi
+  if systemctl is-active --quiet sing-box 2>/dev/null; then echo '  sing-box 服务：active（非节点连通性证明）'; else echo '  sing-box 服务：未确认运行'; fi
+ fi
 }
 node_terminal_qr(){
  local mode=${1:-compact}
@@ -1062,10 +1081,24 @@ node_detail_menu(){
   node_overview "$tag" || return 1
   ui_separator
   columns '01 完整分享链接|02 紧凑二维码|03 链接与二维码' '04 放大二维码|05 显示完整认证信息|06 导出二维码 PNG'
+  if [[ $tag == sb-biz-* ]]; then
+   columns '07 业务健康检测|08 修改域名及出站|09 域名管理' '10 实时连接日志|11 连接日志统计|12 TLS 证书管理'
+  fi
   columns '00 返回' ''
   read -rp "$(ui_prompt '请选择操作：')" n || return
   case $n in
    0|00) return;;
+   7|07|8|08|9|09|10|11|12)
+    if [[ $tag != sb-biz-* ]]; then err '仅业务节点可使用此选项'; else
+     case $n in
+      7|07) business_health "$tag";;
+      8|08) business_domain_edit "$tag";;
+      9|09) business_domain_menu "$tag"; continue;;
+      10) monitor_tag "$tag";;
+      11) business_log_stats "$tag";;
+      12) acme_menu; continue;;
+     esac
+    fi;;
    1|01|2|02|3|03|4|04|5|05|6|06)
     confirm '显示或导出完整认证信息，继续？' || continue
     case $n in
@@ -2625,7 +2658,7 @@ business_guard(){
 business_select(){
  local rows
  rows=$(jq -r '.inbounds[]?|select((.tag//"")|startswith("sb-biz-"))|[.tag,.type,.listen_port]|@tsv' "$C") || return 1
- choose_existing '业务节点' '' "$rows"
+ choose_existing '业务节点' '' "$rows" inbound
 }
 business_list(){
  jq -r '.inbounds[]?|select((.tag//"")|startswith("sb-biz-"))|[.tag,.type,.listen_port]|@tsv' "$C"
@@ -2699,8 +2732,8 @@ business_dns_test(){
  return "$rc"
 }
 business_domain_menu(){
- local t n
- t=$(business_select) || return
+ local t=${1:-} n
+ if [[ -z $t ]]; then t=$(business_select) || return; fi
  while true; do
   ui_menu_title '业务域名管理'
   business_domain_list "$t"
@@ -2741,6 +2774,10 @@ business_health(){
   msg OK '节点 TLS 证书有效、私钥及 SNI 匹配（非握手测试）'
  fi
 }
+business_log_stats(){
+ local t=$1
+ journalctl -u sing-box.service --since '1 hour ago' --no-pager -o cat | python3 -c 'import re,sys; p=re.compile(r"inbound/[^[]+\["+re.escape(sys.argv[1])+r"\]"); print("最近1小时匹配入站日志行数（非流量字节）：",sum(bool(p.search(x)) for x in sys.stdin))' "$t"
+}
 business_menu(){
  local n t
  while true; do
@@ -2752,15 +2789,15 @@ business_menu(){
   read -rp "$(ui_prompt '请选择操作：')" n || return
   case $n in
    1|01) inbound_add anytls business;;
-   2|02) business_list;;
+   2|02) t=$(business_select) && node_detail_menu "$t"; continue;;
    3|03) t=$(business_select) && business_domain_edit "$t";;
    4|04) business_delete;;
-   5|05) t=$(business_select) && confirm '显示节点分享链接及二维码（含认证信息）？' && node_show_links "$t" both;;
+   5|05) t=$(business_select) && node_detail_menu "$t"; continue;;
    6|06) business_domain_menu; continue;;
    7|07) acme_menu; continue;;
    8|08) t=$(business_select) && business_health "$t";;
    9|09) t=$(business_select) && monitor_tag "$t";;
-   10) t=$(business_select) && journalctl -u sing-box.service --since '1 hour ago' --no-pager -o cat | python3 -c 'import re,sys; p=re.compile(r"inbound/[^[]+\["+re.escape(sys.argv[1])+r"\]"); print("最近1小时匹配入站日志行数（非流量字节）：",sum(bool(p.search(x)) for x in sys.stdin))' "$t";;
+   10) t=$(business_select) && business_log_stats "$t";;
    0|00) return;;
    *) err '无效选项';;
   esac
