@@ -889,9 +889,18 @@ for i in c['inbounds']:
  if i.get('listen') in ('127.0.0.1','::1') and t in ('mixed','socks','http'):
   print('本地代理：'+i['tag']+' '+str(i['listen'])+':'+str(p)+'（不生成公网链接）',file=sys.stderr); continue
  if t in ('anytls','hysteria2'):
+  q={'sni':s,'insecure':1}
+  if i.get('tag','').startswith('sb-biz-'):
+   try:
+    import hashlib
+    pem=subprocess.check_output(['openssl','x509','-in',tls['certificate_path'],'-pubkey','-noout'],stderr=subprocess.DEVNULL)
+    der=subprocess.check_output(['openssl','pkey','-pubin','-outform','DER'],input=pem,stderr=subprocess.DEVNULL)
+    q={'sni':s,'insecure':0,'certificate_public_key_sha256':base64.b64encode(hashlib.sha256(der).digest()).decode()}
+   except (KeyError,OSError,subprocess.CalledProcessError):
+    print('业务节点证书指纹不可用，跳过链接：'+i['tag'],file=sys.stderr);continue
   for user in i.get('users',[]):
    if user.get('name') in ('hk-relay','relay-client'): continue
-   print(f"{t}://{u.quote(user['password'],safe='')}@{h}:{p}?{u.urlencode({'sni':s,'insecure':1})}#{i['tag']}")
+   print(f"{t}://{u.quote(user['password'],safe='')}@{h}:{p}?{u.urlencode(q)}#{u.quote(i['tag'],safe='')}")
  elif t=='vless' and tls.get('reality',{}).get('enabled'):
   reality=tls['reality']
   try:
@@ -2303,7 +2312,7 @@ inbound_add() (
    acme)
     domain=$(acme_select) || exit 0
     source_c="$ACME_LIVE/$domain/fullchain.pem"; source_k="$ACME_LIVE/$domain/privkey.pem"; default_sni=$domain
-    echo '独立 ACME 副本暂不自动续期部署；如需现有自动续期联动，请复用已部署的共享证书。';;
+    echo '独立 ACME 副本部署后可在 TLS 证书菜单 15 手动绑定自动续期。';;
    external)
     source_c=$(ask '证书完整路径' '') || exit 1
     source_k=$(ask '私钥完整路径' '') || exit 1;;
@@ -2389,7 +2398,7 @@ inbound_add() (
   echo '仅匹配真实业务目的域名；未匹配域名拒绝。业务专用规则优先于普通分流规则。'
  else echo '路由：继承现有全局策略'; fi
  [[ -z $sni ]] || printf 'TLS SNI：%s\n' "$sni"
- [[ $certsource != acme ]] || echo '注意：独立 ACME 副本需要手动更新，现有自动续期只部署共享证书。'
+ [[ $certsource != acme ]] || echo '注意：独立 ACME 副本需要手动绑定续期（TLS 证书菜单 15）。'
  check "$w/new" || { err '核心不支持该参数或完整配置校验失败'; exit 1; }
  msg OK '完整配置校验通过'
  confirm '确认添加并重启 sing-box？' || exit 0
@@ -2505,7 +2514,9 @@ business_target(){
 # ordinary routing, after the leading IPv6 reject if present. Only actual
 # destination domains are matched; no sniff/Host/SNI rewriting is introduced.
 business_rules_build(){
- local cfg=$1 tag=$2 domains=$3 target=$4
+ local cfg=$1 tag=$2 domains=$3 target=$4 sni
+ sni=$(jq -er --arg t "$tag" '.inbounds[]|select(.tag==$t)|.tls.server_name|select(type=="string" and length>0)' "$cfg") || return 1
+ business_sni_check "$sni" "$domains" || { err '业务域名与节点 TLS SNI 必须分离'; return 1; }
  jq -e --arg t "$tag" --argjson d "$domains" --arg o "$target" '
   def owned: .inbound==[$t] and
    ((.action=="route" and (has("domain") or has("domain_suffix"))) or
