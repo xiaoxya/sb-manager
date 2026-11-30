@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.3.3
+VERSION=2.3.4
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -1112,9 +1112,11 @@ def parse(raw,tag):
    if g("fp"): t["utls"]={"enabled":True,"fingerprint":g("fp")}
   o["tls"]=t
  elif scheme in ("anytls","hy2","hysteria2"):
-  only("sni peer insecure allowInsecure pinSHA256 certificate_public_key_sha256 alpn obfs obfs-password fp type")
+  only("sni peer insecure allowInsecure pinSHA256 certificate_public_key_sha256 alpn obfs obfs-password fp type security headerType")
   check(pw,"缺少节点密码")
-  check(g("type") in ("","tcp" if scheme=="anytls" else "udp"),"不支持此协议传输类型")
+  check(g("security").lower() in ("","tls"),"AnyTLS/Hysteria2 仅支持 TLS 安全类型")
+  check(g("headerType").lower() in ("","none"),"不支持非 none 的 headerType")
+  check(g("type").lower() in (("","tcp","raw") if scheme=="anytls" else ("","udp")),"不支持此协议传输类型")
   o.update(password=pw,tls=tls())
   if g("fp"):
    check(scheme=="anytls","Hysteria2 不支持 uTLS 指纹")
