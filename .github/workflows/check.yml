@@ -51,3 +51,13 @@ jobs:
         run: bash tests/core-smoke.sh
       - name: Local TCP and UDP interoperability
         run: python3 tests/loopback.py
+
+  business-qr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install local QR encoder
+        run: sudo apt-get update && sudo apt-get install -y qrencode
+      - name: Business routing and QR regression
+        run: bash -n tests/business-qr.sh && bash tests/business-qr.sh
