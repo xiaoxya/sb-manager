@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.3.11
+VERSION=2.4.0
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -1789,56 +1789,165 @@ add_preset(){ local n name tag target url w; policy_normal || return 1; ui_menu_
 route_manage(){ local n; [[ -s $C ]] || return 1; policy_ready || return 1; while true; do ui_menu_title '分流规则管理'; jq -r '"默认出站: \(.route.final) | 活动规则: \(.route.rules|length)"' "$C"; columns '01 查看规则|02 添加/修改/删除/排序规则|05 启用/禁用规则|07 添加预设规则集|08 自定义规则集管理' '13 设置默认出站|14 切换分流模式|15 测试域名/IP|16 实时日志|17 导入配置|18 导出配置|19 修复规则下载|00 返回'; read -rp "$(ui_prompt '请选择操作：')" n || return; case $n in 1|01) route_list; jq '.disabled' "$POLICY";; 2|02|8|08) policy_normal && legacy_route_manage;; 5|05) rule_toggle;; 7|07) add_preset;; 13) policy_normal && set_final;; 14) mode_switch;; 15) route_test;; 16) monitor;; 17) route_import;; 18) route_export;; 19) fix_rules;; 0|00) return;; esac; case $n in 2|02|8|08|16) ;; *) ui_pause || return;; esac; done; }
 # Append/remove only the selected inbound; never regenerate other credentials.
 inbound_list(){ jq -r '.inbounds[]|[.tag,.type,(.listen_port // "-")]|@tsv' "$C"; }
-inbound_add() (
- local w type tag p pw sni cp kp keys priv uuid sid target
- [[ -s $C ]] || { err '请先安装服务'; exit 1; }
- need jq openssl sing-box || exit 1
- w=$(mktemp -d) || exit 1; trap 'rm -rf "$w"' EXIT
- inbound_list
- type=$(ask '协议 hysteria2/anytls/vless/shadowsocks/snell' "${1:-anytls}") || exit 1
- case $type in hysteria2) p=443;; anytls) p=59007;; vless) p=443;; shadowsocks) p=18834;; snell) p=8443;; *) err '不支持的协议'; exit 1;; esac
- tag=$(ask '新入站唯一标签' "$type-in") || exit 1
- [[ $tag =~ ^[A-Za-z0-9_.-]+$ ]] || { err '标签无效'; exit 1; }
- jq -e --arg t "$tag" 'any(.inbounds[];.tag==$t)' "$C" >/dev/null && { err '标签重复'; exit 1; }
- if [[ $type == snell ]]; then
-  snell_inbound "$C" "$w/raw" || exit 1
-  jq --arg t "$tag" '.inbounds[-1].tag=$t' "$w/raw" > "$w/new" || exit 1
- else
-  p=$(ask '内部监听端口' "$p") || exit 1; port "$p" || exit 1; p=$((10#$p))
-  # HY2 uses UDP; AnyTLS/VLESS use TCP; SS uses both.
-  if jq -e --argjson p "$p" --arg t "$type" 'any(.inbounds[]; .listen_port==$p and (if $t=="hysteria2" then (.type!="anytls" and .type!="vless" and .type!="snell") elif $t=="shadowsocks" then true else .type!="hysteria2" end))' "$C" >/dev/null; then err '监听端口冲突'; exit 1; fi
-  case $type in
-   hysteria2|anytls)
-    cp=$(jq -r '[.inbounds[]|select(.tls.certificate_path != null and .tls.key_path != null)|.tls.certificate_path][0] // empty' "$C")
-    kp=$(jq -r '[.inbounds[]|select(.tls.certificate_path != null and .tls.key_path != null)|.tls.key_path][0] // empty' "$C")
-    sni=$(ask 'TLS SNI' "$(jq -r '[.inbounds[]|select(.tls.certificate_path != null and .tls.key_path != null)|.tls.server_name][0] // "proxy.example.com"' "$C")") || exit 1
-    [[ $sni =~ ^[A-Za-z0-9.-]+$ ]] || exit 1
-    if [[ -z $cp && -z $kp ]]; then
-     # Keep existing certificates untouched, including legacy layouts.
-     local cd="/etc/sing-box/cert/inbound-$tag"; [[ ! -e $cd ]] || { err '证书目录已存在，请检查后重试'; exit 1; }
-     mkdir -p "$cd" || exit 1
-     cp="$cd/fullchain.pem"; kp="$cd/server.key"
-     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj "/CN=$sni" -addext "subjectAltName=DNS:$sni" -keyout "$kp" -out "$cp" || exit 1
-     local u g; u=$(systemctl show sing-box -p User --value); u=${u:-root}; g=$(systemctl show sing-box -p Group --value); g=${g:-$(id -gn "$u")}
-     chown root:"$g" "$cd" "$kp" "$cp" && chmod 750 "$cd" && chmod 640 "$kp" && chmod 644 "$cp" || exit 1
-    fi
-    [[ -s $cp && -s $kp ]] || { err '现有证书不完整，拒绝覆盖'; exit 1; }
-    pw=$(openssl rand -hex 24) || exit 1
-    jq --arg t "$tag" --arg type "$type" --argjson p "$p" --arg pw "$pw" --arg s "$sni" --arg cp "$cp" --arg kp "$kp" '.inbounds += [{type:$type,tag:$t,listen:"0.0.0.0",listen_port:$p,users:[{name:"client",password:$pw}],tls:{enabled:true,server_name:$s,certificate_path:$cp,key_path:$kp}}]' "$C" > "$w/new" || exit 1;;
-   vless)
-    target=$(ask 'REALITY TLS 目标域名' www.apple.com) || exit 1
-    [[ $target =~ ^[A-Za-z0-9.-]+$ ]] || exit 1
-    keys=$(sing-box generate reality-keypair) || exit 1; priv=$(awk '/PrivateKey/{print $NF}' <<< "$keys"); [[ -n $priv ]] || exit 1
-    uuid=$(sing-box generate uuid) || exit 1; sid=$(openssl rand -hex 8) || exit 1
-    jq --arg t "$tag" --argjson p "$p" --arg s "$target" --arg k "$priv" --arg u "$uuid" --arg sid "$sid" '.inbounds += [{type:"vless",tag:$t,listen:"0.0.0.0",listen_port:$p,users:[{name:"client",uuid:$u,flow:"xtls-rprx-vision"}],tls:{enabled:true,server_name:$s,reality:{enabled:true,handshake:{server:$s,server_port:443},private_key:$k,short_id:[$sid]}}}]' "$C" > "$w/new" || exit 1;;
-   shadowsocks)
-    pw=$(openssl rand -base64 16) || exit 1
-    jq --arg t "$tag" --argjson p "$p" --arg k "$pw" '.inbounds += [{type:"shadowsocks",tag:$t,listen:"0.0.0.0",listen_port:$p,method:"2022-blake3-aes-128-gcm",password:$k}]' "$C" > "$w/new" || exit 1;;
-  esac
+# Conservative port check: allow TCP/UDP sharing but reject same transport
+# even across distinct listen addresses. Check both configured and live sockets.
+inbound_port_free(){
+ local cfg=$1 type=$2 p=$3 sockets
+ jq -e --arg t "$type" --argjson p "$p" '
+ all(.inbounds[]?; .listen_port!=$p or
+ (if $t=="hysteria2" then (.type=="anytls" or .type=="vless" or .type=="snell" or .type=="trojan" or .type=="http")
+ elif $t=="shadowsocks" then false
+ else .type=="hysteria2" or .type=="tuic" end))' "$cfg" >/dev/null || return 1
+ if [[ $type != hysteria2 ]]; then
+  sockets=$(ss -H -lnt "sport = :$p") || return 1
+  [[ -z $sockets ]] || return 1
  fi
- confirm '仅添加该入站，保留其他配置；应用时将重启服务，继续?' || exit 0
- apply "$w/new" && info
+ if [[ $type == hysteria2 || $type == shadowsocks ]]; then
+  sockets=$(ss -H -lnu "sport = :$p") || return 1
+  [[ -z $sockets ]] || return 1
+ fi
+}
+inbound_password(){
+ local mode pw
+ mode=$(choose_existing '认证方式' auto $'auto\t自动生成\nmanual\t手动输入') || return 1
+ if [[ $mode == auto ]]; then openssl rand -hex 24
+ else
+  pw=$(secret '认证密码（不回显）') || return 1
+  [[ -n $pw ]] || { err '密码不能为空'; return 1; }
+  printf '%s' "$pw"
+ fi
+}
+inbound_add() (
+ w=''; created=''; committed=0
+ local type tag base i p default mode listen pw sni='' cp='' kp='' keys priv uuid sid target method bytes v shape certsource='无' rows choice source_c source_k domain u g transport default_sni
+ [[ -s $C ]] || { err '请先安装服务'; exit 1; }
+ need jq openssl sing-box ss python3 || exit 1
+ umask 077
+ w=$(mktemp -d) || exit 1
+ # Never delete a certificate that might still be referenced after a failed rollback.
+ trap 'if [[ -n ${created:-} && ${committed:-0} == 0 ]] && jq -e --arg p "$created/" "all(.inbounds[]?; ((.tls.certificate_path//\"\")|startswith(\$p)|not) and ((.tls.key_path//\"\")|startswith(\$p)|not))" "$C" >/dev/null 2>&1; then rm -rf -- "$created"; fi; [[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
+ cp "$C" "$w/base" || exit 1
+ ui_menu_title '添加协议入站'
+ type=$(choose_existing '代理协议' "${1:-anytls}" $'hysteria2\tHysteria2\nanytls\tAnyTLS\nvless\tVLESS REALITY\nshadowsocks\tShadowsocks\nsnell\tSnell') || exit 0
+ case $type in hysteria2) default=443; transport=UDP; base=hy2-in;; anytls) default=59007; transport=TCP; base=anytls-in;; vless) default=443; transport=TCP; base=vless-reality-in;; shadowsocks) default=18834; transport=TCP/UDP; base=ss-in;; snell) default=8443; transport=TCP; base=snell-in;; esac
+ tag=$base; i=2
+ while jq -e --arg t "$tag" 'any(.inbounds[]?;.tag==$t)' "$w/base" >/dev/null; do tag="$base-$i"; ((i+=1)); done
+ tag=$(ask '新入站唯一标签' "$tag") || exit 1
+ [[ $tag =~ ^[A-Za-z0-9_.-]{1,100}$ ]] && [[ $tag != . && $tag != .. ]] || { err '标签无效'; exit 1; }
+ jq -e --arg t "$tag" 'any(.inbounds[]?;.tag==$t)' "$w/base" >/dev/null && { err '标签重复'; exit 1; }
+ while true; do
+  mode=$(choose_existing '监听端口' default "$(printf 'default\t默认端口 %s\nrandom\t随机可用端口\ncustom\t自定义端口' "$default")") || exit 0
+  case $mode in
+   default) p=$default;;
+   custom) p=$(ask '内部监听端口' '') || exit 1; port "$p" || { err '端口无效'; continue; }; p=$((10#$p));;
+   random)
+    p=''
+    for ((i=0;i<100;i++)); do
+     choice=$(python3 -c 'import secrets;print(20000+secrets.randbelow(40000))') || exit 1
+     if inbound_port_free "$w/base" "$type" "$choice"; then p=$choice; break; fi
+    done
+    [[ -n $p ]] || { err '未找到随机可用端口'; continue; };;
+  esac
+  inbound_port_free "$w/base" "$type" "$p" && break
+  err "端口 $p/$transport 已占用或无法检测，请重新选择" || :
+ done
+ msg OK "监听端口 $p/$transport 可用（部署前再次检查）"
+ echo 'NAT VPS 请确认供应商允许此端口及公网映射；不会自动修改防火墙。'
+ listen=$(choose_existing '监听地址' 0.0.0.0 $'0.0.0.0\tIPv4 全部\n::\tIPv6 通配（双栈取决于系统）\n127.0.0.1\t本地 IPv4\ncustom\t自定义') || exit 0
+ if [[ $listen == custom ]]; then listen=$(ask '本机监听 IP' '') || exit 1; fi
+ python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1])' "$listen" || { err '监听 IP 无效'; exit 1; }
+ case $type in
+ hysteria2|anytls)
+  pw=$(inbound_password) || exit 0
+  rows=$'self\t独立自签证书\nexisting\t复用已有入站证书\nacme\t复制已有 ACME 证书（独立副本）\nexternal\t复制外部证书文件'
+  certsource=$(choose_existing 'TLS 证书来源' existing "$rows") || exit 0
+  default_sni=proxy.example.com
+  case $certsource in
+   existing)
+    rows=$(jq -r '.inbounds[]?|select(.tls.certificate_path and .tls.key_path)|[.tag,(.tls.server_name//"-"),.tls.certificate_path]|@tsv' "$w/base") || exit 1
+    choice=$(choose_existing '复用证书的入站' '' "$rows") || exit 0
+    cp=$(jq -er --arg t "$choice" '.inbounds[]|select(.tag==$t)|.tls.certificate_path' "$w/base") || exit 1
+    kp=$(jq -er --arg t "$choice" '.inbounds[]|select(.tag==$t)|.tls.key_path' "$w/base") || exit 1
+    default_sni=$(jq -r --arg t "$choice" '.inbounds[]|select(.tag==$t)|.tls.server_name//"proxy.example.com"' "$w/base");;
+   acme)
+    domain=$(acme_select) || exit 0
+    source_c="$ACME_LIVE/$domain/fullchain.pem"; source_k="$ACME_LIVE/$domain/privkey.pem"; default_sni=$domain
+    echo '独立 ACME 副本暂不自动续期部署；如需现有自动续期联动，请复用已部署的共享证书。';;
+   external)
+    source_c=$(ask '证书完整路径' '') || exit 1
+    source_k=$(ask '私钥完整路径' '') || exit 1;;
+  esac
+  sni=$(ask 'TLS SNI（证书覆盖的域名）' "$default_sni") || exit 1
+  [[ $sni =~ ^[A-Za-z0-9.-]+$ ]] || { err 'SNI 无效'; exit 1; }
+  if [[ $certsource != existing ]]; then
+   cp="$w/fullchain.pem"; kp="$w/server.key"
+   if [[ $certsource == self ]]; then
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj "/CN=$sni" -addext "subjectAltName=DNS:$sni" -keyout "$kp" -out "$cp" || exit 1
+   else
+    cp -- "$source_c" "$cp" && cp -- "$source_k" "$kp" || exit 1
+   fi
+  fi
+  acme_pair_check "$cp" "$kp" || { err '证书过期、无法读取或私钥不匹配'; exit 1; }
+  openssl x509 -in "$cp" -noout -checkhost "$sni" | grep -q 'does match certificate' || { err '证书不覆盖该 SNI'; exit 1; }
+  jq -n --arg t "$tag" --arg type "$type" --arg l "$listen" --argjson p "$p" --arg pw "$pw" --arg s "$sni" --arg cp "$cp" --arg kp "$kp" '{type:$type,tag:$t,listen:$l,listen_port:$p,users:[{name:"client",password:$pw}],tls:{enabled:true,server_name:$s,certificate_path:$cp,key_path:$kp}}' > "$w/node" || exit 1;;
+ vless)
+  target=$(ask 'REALITY TLS 目标域名' www.apple.com) || exit 1
+  [[ $target =~ ^[A-Za-z0-9.-]+$ ]] || exit 1
+  keys=$(sing-box generate reality-keypair) || exit 1
+  priv=$(awk '/PrivateKey/{print $NF}' <<< "$keys"); [[ -n $priv ]] || exit 1
+  uuid=$(sing-box generate uuid) && sid=$(openssl rand -hex 8) || exit 1
+  jq -n --arg t "$tag" --arg l "$listen" --argjson p "$p" --arg s "$target" --arg k "$priv" --arg u "$uuid" --arg sid "$sid" '{type:"vless",tag:$t,listen:$l,listen_port:$p,users:[{name:"client",uuid:$u,flow:"xtls-rprx-vision"}],tls:{enabled:true,server_name:$s,reality:{enabled:true,handshake:{server:$s,server_port:443},private_key:$k,short_id:[$sid]}}}' > "$w/node" || exit 1;;
+ shadowsocks)
+  method=$(choose_existing '加密算法' 2022-blake3-aes-128-gcm $'2022-blake3-aes-128-gcm\t16字节密钥\n2022-blake3-aes-256-gcm\t32字节密钥\n2022-blake3-chacha20-poly1305\t32字节密钥') || exit 0
+  bytes=32; [[ $method != 2022-blake3-aes-128-gcm ]] || bytes=16
+  mode=$(choose_existing '认证密钥' auto $'auto\t自动生成\nmanual\t输入 Base64 密钥') || exit 0
+  if [[ $mode == auto ]]; then pw=$(openssl rand -base64 "$bytes") || exit 1; else pw=$(secret 'Base64 密钥') || exit 1; fi
+  printf '%s' "$pw" | python3 -c 'import base64,sys; assert len(base64.b64decode(sys.stdin.read(),validate=True))==int(sys.argv[1])' "$bytes" || { err '密钥长度或 Base64 格式错误'; exit 1; }
+  jq -n --arg t "$tag" --arg l "$listen" --argjson p "$p" --arg m "$method" --arg pw "$pw" '{type:"shadowsocks",tag:$t,listen:$l,listen_port:$p,method:$m,password:$pw}' > "$w/node" || exit 1;;
+ snell)
+  v=$(choose_existing 'Snell 版本' v6 $'v5\t服务端版本5\nv6\t服务端版本6') || exit 0
+  pw=$(inbound_password) || exit 0
+  if [[ $v == v6 ]]; then
+   shape=$(choose_existing '流量整形' default $'default\nunshaped') || exit 0
+   jq -n --arg t "$tag" --arg l "$listen" --argjson p "$p" --arg pw "$pw" --arg m "$shape" '{type:"snell",tag:$t,listen:$l,listen_port:$p,version:6,psk:$pw,mode:$m}' > "$w/node" || exit 1
+  else
+   shape=$(choose_existing 'HTTP 混淆' none $'none\nhttp') || exit 0
+   jq -n --arg t "$tag" --arg l "$listen" --argjson p "$p" --arg pw "$pw" --arg m "$shape" '{type:"snell",tag:$t,listen:$l,listen_port:$p,version:5,psk:$pw,obfs_mode:$m}' > "$w/node" || exit 1
+  fi;;
+ esac
+ jq --slurpfile n "$w/node" '.inbounds += $n' "$w/base" > "$w/new" || exit 1
+ ui_menu_title '新入站配置确认'
+ printf '协议：%s\n标签：%s\n监听：%s / %s / %s\n证书来源：%s\n路由：继承现有全局策略\n' "$type" "$tag" "$listen" "$p" "$transport" "$certsource"
+ [[ -z $sni ]] || printf 'TLS SNI：%s\n' "$sni"
+ check "$w/new" || { err '核心不支持该参数或完整配置校验失败'; exit 1; }
+ msg OK '完整配置校验通过'
+ confirm '确认添加并重启 sing-box？' || exit 0
+ cmp -s "$C" "$w/base" || { err '配置在向导期间已变化，请重新添加'; exit 1; }
+ inbound_port_free "$C" "$type" "$p" || { err '端口已被占用'; exit 1; }
+ if [[ $certsource == self || $certsource == acme || $certsource == external ]]; then
+  local cd="/etc/sing-box/cert/inbound-$tag"
+  [[ ! -e $cd ]] || { err '独立证书目录已存在，拒绝覆盖'; exit 1; }
+  u=$(systemctl show sing-box -p User --value); u=${u:-root}
+  g=$(systemctl show sing-box -p Group --value); g=${g:-$(id -gn "$u")}
+  install -d /etc/sing-box/cert || exit 1
+  mkdir -m 750 "$cd" || exit 1; created=$cd
+  chown root:"$g" "$cd" && install -o root -g "$g" -m 644 "$cp" "$cd/fullchain.pem" && install -o root -g "$g" -m 640 "$kp" "$cd/server.key" || exit 1
+  jq --arg t "$tag" --arg c "$cd/fullchain.pem" --arg k "$cd/server.key" '(.inbounds[]|select(.tag==$t)|.tls) |= (.certificate_path=$c|.key_path=$k)' "$w/new" > "$w/final" || exit 1
+ else cp "$w/new" "$w/final" || exit 1; fi
+ apply "$w/final" || exit 1
+ committed=1
+ msg OK "新增入站 $tag 已应用"
+ if [[ $type == vless && -s $SEC_STATE ]]; then echo '提醒：REALITY 防护端口可能变化，请在安全防护管理重新应用配置。'; fi
+ echo '以下仅显示新增节点认证配置，请妥善保管。'
+ jq --arg t "$tag" '.inbounds[]|select(.tag==$t)|del(.tls.reality.private_key)' "$C"
+ if [[ $type == vless ]]; then printf 'REALITY PublicKey: '; public_key "$priv"; fi
+ if [[ -n $sni ]]; then
+  cp=$(jq -r --arg t "$tag" '.inbounds[]|select(.tag==$t)|.tls.certificate_path' "$C")
+  printf 'TLS SPKI SHA256 Base64: '; pin "$cp"; echo
+ fi
+ echo '完整分享链接可通过入站管理 → 查看节点信息获取。'
 )
+
 inbound_delete(){
  local t
  [[ -s $C ]] || return 1
