@@ -2,7 +2,7 @@
 
 面向 Debian / Ubuntu 的 sing-box 部署、节点管理、智能分流及维护工具。支持单 VPS、双 VPS 和多落地出站架构，不限制服务器所在地区。
 
-**当前版本：v2.3.3** · 目标核心版本：sing-box 1.14.x · Bash / systemd
+**当前版本：v2.3.4** · 目标核心版本：sing-box 1.14.x · Bash / systemd
 
 ## 功能
 
@@ -449,3 +449,7 @@ AnyTLS/HY2 可补充 Base64 SPKI SHA256 公钥指纹；若链接关闭证书验�
 ## v2.3.3 分享链接导入兼容性
 
 08 分享链接导入支持 VLESS WS+TLS（不支持 Vision Flow、REALITY WS 或 gRPC），允许常见纯显示元数据，未知扩展参数报告参数名而不显示值；AnyTLS 支持 fp，AnyTLS/Hysteria2 检查传输类型。导入前适配已有 DNS resolver、检查完整配置；连通测试失败可输入 SAVE 并最终确认保存备用节点，不修改默认出站或分流规则。实际链接尚未提供，未验证其具体扩展参数；尚未进行真实连接及 Bash 语法测试。
+
+## v2.3.4 AnyTLS 分享链接兼容性修复
+
+支持 AnyTLS 分享链接的 `security=tls`、`headerType=none`、`type=tcp/raw`，允许空值或省略对应默认参数，拒绝不兼容的安全类型和非 none 的 headerType。Hysteria2 同样接受 TLS 和 none 声明，保留 UDP 类型校验。源码复核完成，未执行实际节点连接或 Bash 语法测试。
