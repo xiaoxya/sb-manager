@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.2
+VERSION=2.4.3
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -2708,10 +2708,110 @@ acme_auto_deploy(){
  if cmp -s "$ACME_LIVE/$d/fullchain.pem" "$ACME_DEPLOY/fullchain.pem" && cmp -s "$ACME_LIVE/$d/privkey.pem" "$ACME_DEPLOY/server.key"; then return 0; fi
  acme_deploy_pair "$ACME_LIVE/$d/fullchain.pem" "$ACME_LIVE/$d/privkey.pem" "$d" auto
 }
+# Bind independent copies by certificate directory, not by transient menu index.
+ACME_BINDINGS="$ACME_DIR/independent.json"
+acme_bindings(){
+ if [[ -f $ACME_BINDINGS ]]; then jq -e 'type=="object"' "$ACME_BINDINGS" >/dev/null && cat "$ACME_BINDINGS"; else echo '{}'; fi
+}
+acme_binding_edit() (
+ local dir=$1 domain=$2 tmp
+ umask 077
+ install -d -m 700 "$ACME_DIR" || exit 1
+ exec 9>"$ACME_DIR/deploy.lock"; flock -n 9 || { err '证书部署正在进行'; exit 1; }
+ tmp=$(mktemp "$ACME_DIR/.bindings.XXXXXX") || exit 1
+ if acme_bindings | jq --arg p "$dir" --arg d "$domain" 'if $d=="" then del(.[$p]) else .[$p]=$d end' > "$tmp"; then
+  mv -f "$tmp" "$ACME_BINDINGS" || { rm -f "$tmp"; exit 1; }
+ else rm -f "$tmp"; exit 1; fi
+)
+acme_independent_dir(){
+ local tag dir
+ tag=$(select_inbound '独立证书入站' '') || return 1
+ dir=$(jq -er --arg t "$tag" '.inbounds[]|select(.tag==$t)|.tls.certificate_path|select(type=="string")|sub("/fullchain.pem$";"")' "$C") || return 1
+ [[ $dir =~ ^/etc/sing-box/cert/inbound-[A-Za-z0-9_.-]+$ && -d $dir && ! -L $dir ]] || { err '仅支持管理器独立证书目录'; return 1; }
+ printf '%s' "$dir"
+}
+acme_independent_validate(){
+ local dir=$1 domain=$2 c k name names
+ [[ $dir =~ ^/etc/sing-box/cert/inbound-[A-Za-z0-9_.-]+$ && -d $dir && ! -L $dir ]] || return 1
+ [[ $(acme_domain "$domain") == "$domain" ]] || return 1
+ c="$ACME_LIVE/$domain/fullchain.pem"; k="$ACME_LIVE/$domain/privkey.pem"
+ [[ -f $dir/fullchain.pem && ! -L $dir/fullchain.pem && -f $dir/server.key && ! -L $dir/server.key ]] || return 1
+ acme_pair_check "$c" "$k" || return 1
+ [[ $(pin "$c") == "$(pin "$dir/fullchain.pem")" && -n $(pin "$c") ]] || { err 'SPKI 变化，拒绝自动部署'; return 1; }
+ names=$(jq -er --arg c "$dir/fullchain.pem" --arg k "$dir/server.key" '
+ [.inbounds[]?|select(.tls.certificate_path==$c or .tls.key_path==$k)] |
+ select(length>0 and all(.[];.tls.certificate_path==$c and .tls.key_path==$k and (.tls.server_name|type=="string" and length>0))) | .[].tls.server_name' "$C") || return 1
+ while IFS= read -r name; do
+  LC_ALL=C openssl x509 -in "$c" -noout -checkhost "$name" | grep -q 'does match certificate' || { err "证书不覆盖 $name"; return 1; }
+ done <<< "$names"
+}
+acme_independent_bind(){
+ local dir domain
+ dir=$(acme_independent_dir) || return 1
+ domain=$(acme_select) || return 1
+ acme_independent_validate "$dir" "$domain" || { err '绑定校验失败，仅允许相同公钥和匹配 SNI 的证书'; return 1; }
+ confirm "绑定 $dir 至 $domain 的自动续期？" || return 0
+ acme_binding_edit "$dir" "$domain"
+}
+acme_independent_unbind(){
+ local rows dir
+ rows=$(acme_bindings | jq -r 'to_entries[]|[.key,.value]|@tsv') || return 1
+ dir=$(choose_existing '解除绑定' '' "$rows") || return 1
+ confirm '解除绑定（保留当前证书文件）？' || return 0
+ acme_binding_edit "$dir" ''
+}
+acme_independent_deploy() (
+ local dir=$1 domain=$2 active=0 u g old c k
+ w=''
+ exec 9>"$ACME_DIR/deploy.lock"; flock -n 9 || exit 1
+ # Recheck binding while locked; stale selections must not deploy.
+ [[ $(acme_bindings | jq -r --arg p "$dir" '.[$p]//empty') == "$domain" ]] || exit 1
+ acme_independent_validate "$dir" "$domain" || exit 1
+ c="$ACME_LIVE/$domain/fullchain.pem"; k="$ACME_LIVE/$domain/privkey.pem"
+ if cmp -s "$c" "$dir/fullchain.pem" && cmp -s "$k" "$dir/server.key"; then exit 0; fi
+ umask 077; w=$(mktemp -d) || exit 1
+ trap '[[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
+ old=$(backup) || exit 1
+ cp -a "$dir/fullchain.pem" "$w/cert" && cp -a "$dir/server.key" "$w/key" || exit 1
+ u=$(systemctl show sing-box -p User --value); u=${u:-root}
+ g=$(systemctl show sing-box -p Group --value); g=${g:-$(id -gn "$u")}
+ systemctl is-active --quiet sing-box && active=1
+ # Stage in the destination filesystem; rollback on validation/restart failure.
+ if install -o root -g "$g" -m 644 "$c" "$dir/fullchain.pem.next" &&
+    install -o root -g "$g" -m 640 "$k" "$dir/server.key.next" &&
+    mv -fT "$dir/fullchain.pem.next" "$dir/fullchain.pem" &&
+    mv -fT "$dir/server.key.next" "$dir/server.key" &&
+    sing-box check -C /etc/sing-box &&
+    { ((active==0)) || { systemctl restart sing-box && sleep 2 && systemctl is-active --quiet sing-box; }; }; then
+  msg OK "独立证书已更新：$dir；备份：$old"; exit 0
+ fi
+ rm -f -- "$dir/fullchain.pem.next" "$dir/server.key.next"
+ if cp -a "$w/cert" "$dir/fullchain.pem" && cp -a "$w/key" "$dir/server.key"; then
+  ((active==0)) || systemctl restart sing-box || :
+ else err "证书恢复失败，请使用备份 $old" || :; fi
+ err '独立证书部署失败'; exit 1
+)
+acme_independent_auto(){
+ local rows dir domain rc=0
+ rows=$(acme_bindings | jq -r 'to_entries[]|[.key,.value]|@tsv') || return 1
+ while IFS=$'\t' read -r dir domain; do
+  [[ -n $dir ]] || continue
+  acme_independent_deploy "$dir" "$domain" || rc=1
+ done <<< "$rows"
+ return "$rc"
+}
+acme_dry_run(){
+ need certbot || return 1
+ confirm '使用 ACME staging 模拟续期？不部署测试证书，但会进行真实域名验证。' || return 0
+ acme_cmd renew --dry-run --non-interactive
+}
 acme_renew(){
  need certbot || return 1
- acme_cmd renew --non-interactive || return 1
- acme_auto_deploy
+ local rc=0
+ acme_cmd renew --non-interactive || rc=1
+ acme_auto_deploy || rc=1
+ acme_independent_auto || rc=1
+ return "$rc"
 }
 acme_timer(){
  local op
@@ -2767,6 +2867,7 @@ acme_delete(){
  local d
  d=$(acme_select) || return 1
  if [[ -s $ACME_HOOK ]] && grep -Fxq "$d" "$ACME_HOOK"; then err '证书仍绑定自动部署，先部署其他证书或恢复原始证书'; return 1; fi
+ if acme_bindings | jq -e --arg d "$d" 'any(.[];.==$d)' >/dev/null; then err '证书仍有独立续期绑定'; return 1; fi
  confirm "删除 ACME 证书 $d（不撤销、不删除已部署副本）?" || return 0
  acme_cmd delete --cert-name "$d" --non-interactive && rm -f -- "$ACME_DIR/$d.cloudflare.ini"
 }
@@ -2774,12 +2875,12 @@ acme_menu(){
  local n
  while true; do
  ui_menu_title 'TLS 证书管理'
- columns '01 安装 ACME 工具|02 HTTP-01 域名签发|03 Cloudflare DNS 签发|04 通配符证书签发|05 导入已有证书|06 查看证书信息|07 查看证书有效期' '08 部署证书至节点|09 手动续期证书|10 自动续期管理|11 证书公钥指纹|12 TCP TLS 连接验证|13 恢复备份证书|14 删除 ACME 证书'
+ columns '01 安装 ACME 工具|02 HTTP-01 域名签发|03 Cloudflare DNS 签发|04 通配符证书签发|05 导入已有证书|06 查看证书信息|07 查看证书有效期' '08 部署证书至节点|09 手动续期证书|10 自动续期管理|11 证书公钥指纹|12 TCP TLS 连接验证|13 恢复备份证书|14 删除 ACME 证书|15 独立证书续期绑定|16 查看续期绑定|17 解除续期绑定|18 模拟续期测试'
  echo '00 返回'
  read -rp "$(ui_prompt '请选择操作：')" n || return
  case $n in
   1|01) acme_install;; 2|02) acme_issue http;; 3|03) acme_issue dns;; 4|04) acme_issue wildcard;; 5|05) acme_import;; 6|06) acme_info;; 7|07) acme_expiry;;
-  8|08) acme_deploy;; 9|09) acme_renew;; 10) acme_timer;; 11) pin "$ACME_DEPLOY/fullchain.pem"; echo;; 12) acme_verify;; 13) acme_restore;; 14) acme_delete;; 0|00) return;; *) err '无效选项';;
+  8|08) acme_deploy;; 9|09) acme_renew;; 10) acme_timer;; 11) pin "$ACME_DEPLOY/fullchain.pem"; echo;; 12) acme_verify;; 13) acme_restore;; 14) acme_delete;; 15) acme_independent_bind;; 16) acme_bindings;; 17) acme_independent_unbind;; 18) acme_dry_run;; 0|00) return;; *) err '无效选项';;
  esac
  ui_pause || return
  done
