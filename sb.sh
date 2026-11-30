@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.6
+VERSION=2.4.7
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -867,17 +867,27 @@ init_role() (
  apply "$w/final" || exit 1; rm -f "$POLICY"; printf '%s\n' "$host" > "$META"; systemctl enable sing-box; info
 )
 info(){
- local h; h=$(cat "$META" 2>/dev/null || echo '未设置公网地址'); echo "公网连接地址: $h"; jq -r '.inbounds[]|{type,tag,listen_port,users,password,method,version,psk,mode,obfs_mode,tls:(.tls|if . then {server_name,certificate_path,reality:(.reality|if . then {short_id,handshake} else null end)} else null end)}' "$C"
- local certpath; certpath=$(jq -r '[.inbounds[]|.tls.certificate_path // empty][0] // empty' "$C"); [[ -z $certpath ]] || { printf 'TLS SPKI SHA256 Base64: '; pin "$certpath"; echo; }
- local k; k=$(jq -r '.inbounds[]|.tls.reality.private_key // empty' "$C"); [[ -z $k ]] || { printf 'REALITY PublicKey: '; public_key "$k"; }
+ local selected=${1:-} view=${2:-details} h; h=$(cat "$META" 2>/dev/null || echo '未设置公网地址'); if [[ $view == details ]]; then
+ echo "公网连接地址: $h"
+ jq --arg t "$selected" '.inbounds[]|select($t=="" or .tag==$t)|{type,tag,listen,listen_port,users,password,method,version,psk,mode,obfs_mode,tls:(.tls|if . then {server_name,certificate_path,reality:(.reality|if . then {short_id,handshake} else null end)} else null end)}' "$C"
+ fi
+ if [[ $view == details ]]; then
+ local certpath k
+ while IFS= read -r certpath; do [[ -z $certpath ]] || { printf 'TLS SPKI SHA256 Base64: '; pin "$certpath"; echo; }; done < <(jq -r --arg t "$selected" '.inbounds[]|select($t=="" or .tag==$t)|.tls.certificate_path//empty' "$C")
+ while IFS= read -r k; do [[ -z $k ]] || { printf 'REALITY PublicKey: '; public_key "$k"; }; done < <(jq -r --arg t "$selected" '.inbounds[]|select($t=="" or .tag==$t)|.tls.reality.private_key//empty' "$C")
+ fi
  if [[ $h != '未设置公网地址' ]]; then
- python3 - "$C" "$h" <<'PYLINK'
+ python3 - "$C" "$h" "$selected" "$view" <<'PYLINK'
 import json,sys,urllib.parse as u,base64,subprocess
 c=json.load(open(sys.argv[1])); h=sys.argv[2]; h=f'[{h}]' if ':' in h and not h.startswith('[') else h
 for i in c['inbounds']:
+ if sys.argv[3] and i.get('tag')!=sys.argv[3]: continue
  t=i['type']; p=i.get('listen_port'); tls=i.get('tls',{}); s=tls.get('server_name','')
+ if not isinstance(p,int): continue
+ if i.get('listen') in ('127.0.0.1','::1') and t not in ('mixed','socks','http'):
+  print('本地监听，跳过公网分享链接：'+i['tag'],file=sys.stderr);continue
  if i.get('listen') in ('127.0.0.1','::1') and t in ('mixed','socks','http'):
-  print('本地代理：'+i['tag']+' '+str(i['listen'])+':'+str(p)+'（不生成公网链接）'); continue
+  print('本地代理：'+i['tag']+' '+str(i['listen'])+':'+str(p)+'（不生成公网链接）',file=sys.stderr); continue
  if t in ('anytls','hysteria2'):
   for user in i.get('users',[]):
    if user.get('name') in ('hk-relay','relay-client'): continue
@@ -942,13 +952,81 @@ for i in c['inbounds']:
   params=[f"snell, {endpoint}, {p}",f"psk={i.get('psk','')}",f"version={version}"]
   if version==4 and i.get('obfs_mode')=='http': params.extend(['obfs=http','obfs-host=bing.com'])
   if version==6: params.append("mode="+i.get('mode','default'))
-  print("Snell 参数（Surge 风格，客户端字段可能不同）: "+', '.join(params))
+  if sys.argv[4]=="details": print("Snell 参数（Surge 风格，客户端字段可能不同）: "+', '.join(params))
  elif t=='shadowsocks':
   auth=base64.urlsafe_b64encode((i['method']+':'+i['password']).encode()).decode().rstrip('=')
   print(f"ss://{auth}@{h}:{p}#{i['tag']}")
 PYLINK
- echo '自签链接中的 insecure=1 仅为兼容部分客户端；优先手动设置上面的公钥指纹。'
+ [[ $view != details ]] || echo '自签链接中的 insecure=1 仅为兼容部分客户端；优先手动设置上面的公钥指纹。'
+ else
+  [[ $view == details ]] || { err '请先设置公网连接地址'; return 1; }
  fi
+}
+# QR content is piped via stdin; never contact a remote QR service.
+node_qr_need(){
+ command -v qrencode >/dev/null && return 0
+ confirm '缺少 qrencode，是否通过 APT 安装？' || return 1
+ apt-get install -y qrencode
+}
+node_links(){
+ local tag=$1
+ info "$tag" links
+}
+node_show_links() (
+ w=''
+ local tag=$1 mode=$2 link n=0 out=''
+ umask 077
+ w=$(mktemp -d) || exit 1
+ trap '[[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
+ node_links "$tag" > "$w/links" || exit 1
+ [[ -s $w/links ]] || { err '没有可导出的分享链接（本地监听或协议不支持）'; exit 1; }
+ if [[ $mode == qr || $mode == both || $mode == png ]]; then node_qr_need || exit 1; fi
+ if [[ $mode == png ]]; then
+  out=$(mktemp -d /root/sb-node-qr.XXXXXX) || exit 1
+ fi
+ while IFS= read -r link; do
+  [[ $link =~ ^(vless|anytls|hysteria2|ss|trojan|tuic|socks5|http):// ]] || continue
+  ((n+=1))
+  ui_separator
+  printf '节点链接 %02d\n' "$n"
+  case $mode in
+   links) printf '%s\n' "$link";;
+   both) printf '%s\n' "$link"; printf '%s' "$link" | qrencode -t ANSIUTF8 -m 4 || exit 1;;
+   qr) printf '%s' "$link" | qrencode -t ANSIUTF8 -m 4 || exit 1;;
+   png) printf '%s' "$link" | qrencode -t PNG -s 8 -m 4 -o "$out/node-$n.png" || { err "PNG 生成失败，已生成文件位于 $out"; exit 1; }; chmod 600 "$out/node-$n.png" || exit 1;;
+  esac
+ done < "$w/links"
+ ((n>0)) || { err '没有支持二维码的链接'; exit 1; }
+ [[ $mode != png ]] || msg OK "二维码保存在 $out（包含认证信息，请勿公开）"
+)
+node_info_menu(){
+ local n t path
+ while true; do
+  ui_menu_title '节点信息管理'
+  columns '01 查看全部节点|02 查看指定节点|03 显示节点分享链接|04 显示节点二维码' '05 链接与二维码同时显示|06 导出二维码 PNG|07 导出指定入站 JSON|08 导出全部节点链接'
+  ui_separator; columns '00 返回' ''; ui_separator
+  read -rp "$(ui_prompt '请选择操作：')" n || return
+  case $n in
+   1|01) confirm '显示全部节点认证信息？' && info;;
+   2|02) t=$(select_inbound '节点' '') && confirm '显示该节点认证信息？' && info "$t";;
+   3|03|4|04|5|05|6|06)
+    t=$(select_inbound '节点' '') || continue
+    confirm '分享链接及二维码含完整认证信息，继续？' || continue
+    case $n in 3|03) node_show_links "$t" links;; 4|04) node_show_links "$t" qr;; 5|05) node_show_links "$t" both;; 6|06) node_show_links "$t" png;; esac;;
+   7|07)
+    t=$(select_inbound '节点' '') || continue
+    confirm '导出服务端入站 JSON（可能含私钥，非客户端配置）？' || continue
+    path=$(mktemp /root/sb-inbound.XXXXXX.json) || continue
+    if jq -e --arg t "$t" '.inbounds[]|select(.tag==$t)' "$C" > "$path"; then chmod 600 "$path"; msg OK "$path"; else rm -f "$path"; fi;;
+   8|08)
+    confirm '导出全部分享链接（含认证信息）？' || continue
+    path=$(mktemp /root/sb-links.XXXXXX.txt) || continue
+    if node_links '' > "$path" && [[ -s $path ]]; then chmod 600 "$path"; msg OK "$path"; else rm -f "$path"; err '没有可导出链接' || :; fi;;
+   0|00) return;;
+   *) err '无效选项';;
+  esac
+  ui_pause || return
+ done
 }
 reality_test() ( local w key pub; w=$(mktemp -d); trap 'rm -rf "$w"' EXIT; key=$(jq -er '.inbounds[]|select(.tag=="vless-reality-in")|.tls.reality.private_key' "$C") || exit 1; pub=$(public_key "$key") || exit 1; jq --arg pub "$pub" '.inbounds[]|select(.tag=="vless-reality-in")|{type:"vless",tag:"reality-test",server:"127.0.0.1",server_port:.listen_port,uuid:.users[0].uuid,flow:.users[0].flow,tls:{enabled:true,server_name:.tls.server_name,utls:{enabled:true,fingerprint:"chrome"},reality:{enabled:true,public_key:$pub,short_id:.tls.reality.short_id[0]}}}' "$C" > "$w/o" && probe "$w/o"; )
 fix_rules(){ local f; f=$(mktemp); rules > "$f"; edit --slurpfile r "$f" '.http_clients=((.http_clients // [])|map(select(.tag!="rule-download")))+$r[0].http_clients|.route.default_http_client="rule-download"|.route.rule_set |= map(if .type=="remote" and (.http_client == null or .http_client == "rule-download") then del(.download_detour,.http_client) else . end)'; local rc=$?; rm -f "$f"; return "$rc"; }
@@ -2365,7 +2443,7 @@ service_menu(){
    5|05) inbound_add;;
    6|06) inbound_delete;;
    7|07) change_port;;
-   8|08) info;;
+   8|08) node_info_menu; continue;;
    9|09) set_public_address;;
    0|00) return;;
    *) err '无效选项';;
