@@ -972,7 +972,7 @@ relay(){ local t; t=$(relay_tag 2>/dev/null) || t=$(select_proxy) || return 1; p
 # Map a newly generated outbound to an existing resolver in the production config.
 proxy_resolver(){
  local input=$1 output=$2 tag
- tag=$(jq -er '(.dns.servers//[]|map(.tag//empty)) as $tags | ([.route.default_domain_resolver|if type=="object" then .server else . end,.dns.final]|map(select(type=="string" and .!="")) + ["local-dns"] + $tags) | map(select(. as $t|$tags|index($t)!=null)) | .[0]//empty' "$C" 2>/dev/null) || tag=''
+ tag=$(jq -er '(.dns.servers//[]|map(.tag//empty)) as $tags | ([(.route.default_domain_resolver|if type=="object" then .server else . end),.dns.final]|map(select(type=="string" and .!="")) + ["local-dns"] + $tags) | map(select(. as $t|$tags|index($t)!=null)) | .[0]//empty' "$C" 2>/dev/null) || tag=''
  if [[ -n $tag ]]; then
   jq --arg tag "$tag" 'if .server then .domain_resolver={server:$tag,strategy:"ipv4_only"} else . end' "$input" > "$output"
  else
