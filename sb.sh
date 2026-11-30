@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.3.1
+VERSION=2.3.2
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -45,7 +45,7 @@ ui_prompt(){ if [[ -t 2 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then pr
 msg(){ printf '\n[%s] %s\n' "$1" "$2"; }
 err(){ msg ERROR "$*" >&2; return 1; }
 ask(){ local a; read -rp "$1 [$2]: " a || return 1; printf '%s' "${a:-$2}"; }
-secret(){ local a; read -rsp "$1: " a; echo >&2; printf '%s' "$a"; }
+secret(){ local a; read -rsp "$1: " a || { echo >&2; return 1; }; echo >&2; printf '%s' "$a"; }
 confirm(){ local a; read -rp "$1 [y/N]: " a; [[ $a == y || $a == Y ]]; }
 need(){ local x; for x in "$@"; do command -v "$x" >/dev/null || { err "缺少 $x，请先安装依赖"; return 1; }; done; }
 port(){ [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1>=1 && 10#$1<=65535)); }
@@ -580,7 +580,7 @@ make_relay(){
  case $type in anytls) p=59007;; shadowsocks) p=18834;; hysteria2) p=21196;; vless) p=443;; snell) p=8443;; *) err '协议错误'; return 1;; esac
  host=$(ask '落地公网域名/IP' "$( [[ -f $old ]] && jq -r '.server' "$old" || echo landing.example.com )") || return 1
  if [[ -f $old && $(jq -r '.type' "$old") == "$type" ]]; then p=$(jq -r '.server_port' "$old"); fi
- p=$(ask '公网端口' "$p"); port "$p" || return 1; p=$((10#$p))
+ p=$(ask '公网端口' "$p") || return 1; port "$p" || { err '公网端口无效'; return 1; }; p=$((10#$p))
  if [[ $type == snell ]]; then
   make_snell "$f" "$host" "$p" "$old"
   return $?
@@ -589,25 +589,32 @@ make_relay(){
   make_vless "$f" "$host" "$p" "$old"
   return $?
  fi
- pw=$(secret '中转密码（同协议回车保留）'); if [[ -z $pw && -f $old && $(jq -r '.type' "$old") == "$type" ]]; then pw=$(jq -r '.password' "$old"); fi; [[ -n $pw ]] || return 1
+ pw=$(secret '中转密码（同协议回车保留）') || return 1; if [[ -z $pw && -f $old && $(jq -r '.type' "$old") == "$type" ]]; then pw=$(jq -r '.password' "$old"); fi; [[ -n $pw ]] || { err '中转密码不能为空'; return 1; }
  if [[ $type == shadowsocks ]]; then
- method=$(ask '加密算法' '2022-blake3-aes-128-gcm'); jq -n --arg h "$host" --argjson p "$p" --arg pw "$pw" --arg m "$method" '{type:"shadowsocks",tag:"relay-out",server:$h,server_port:$p,password:$pw,method:$m,domain_resolver:{server:"local-dns",strategy:"ipv4_only"}}' > "$f"
+ method=$(ask '加密算法' "$( [[ -f $old ]] && jq -r '.method // "2022-blake3-aes-128-gcm"' "$old" || echo 2022-blake3-aes-128-gcm )") || return 1; jq -n --arg h "$host" --argjson p "$p" --arg pw "$pw" --arg m "$method" '{type:"shadowsocks",tag:"relay-out",server:$h,server_port:$p,password:$pw,method:$m,domain_resolver:{server:"local-dns",strategy:"ipv4_only"}}' > "$f"
  else
- sni=$(ask 'TLS SNI' "$( [[ -f $old ]] && jq -r '.tls.server_name // "landing-proxy.example.com"' "$old" || echo landing-proxy.example.com )"); key=$(ask '证书公钥 SHA256 Base64' "$( [[ -f $old ]] && jq -r '.tls.certificate_public_key_sha256[0] // ""' "$old" || : )"); [[ $key =~ ^[A-Za-z0-9+/]{43}=$ ]] || { err '指纹格式不正确'; return 1; }
- jq -n --arg t "$type" --arg h "$host" --argjson p "$p" --arg pw "$pw" --arg s "$sni" --arg k "$key" '{type:$t,tag:"relay-out",server:$h,server_port:$p,password:$pw,domain_resolver:{server:"local-dns",strategy:"ipv4_only"},tls:{enabled:true,server_name:$s,certificate_public_key_sha256:[$k]}}' > "$f"
+ local default_sni=$host
+ if [[ -f $old ]]; then default_sni=$(jq -r --arg h "$host" '.tls.server_name // $h' "$old"); fi
+ sni=$(ask 'TLS SNI' "$default_sni") || return 1
+ [[ -n $sni ]] || { err 'TLS SNI 不能为空'; return 1; }
+ key=$(ask '证书公钥 SHA256 Base64（公信 CA 证书可留空，none 清除旧指纹）' "$( [[ -f $old ]] && jq -r '.tls.certificate_public_key_sha256[0] // ""' "$old" || : )") || return 1
+ [[ $key != none ]] || key=''
+ [[ -z $key || $key =~ ^[A-Za-z0-9+/]{43}=$ ]] || { err '指纹格式不正确'; return 1; }
+ jq -n --arg t "$type" --arg h "$host" --argjson p "$p" --arg pw "$pw" --arg s "$sni" --arg k "$key" '{type:$t,tag:"relay-out",server:$h,server_port:$p,password:$pw,domain_resolver:{server:"local-dns",strategy:"ipv4_only"},tls:({enabled:true,server_name:$s,insecure:false}+(if $k=="" then {} else {certificate_public_key_sha256:[$k]} end))}' > "$f" || return 1
  if [[ $type == hysteria2 ]]; then
  local obfs tmp; obfs=$(secret 'Salamander 混淆密码（无则回车，同协议保留旧值）'); if [[ -z $obfs && -f $old && $(jq -r '.type' "$old") == hysteria2 ]]; then obfs=$(jq -r '.obfs.password // ""' "$old"); fi; if [[ -n $obfs ]]; then tmp=$(mktemp); jq --arg pw "$obfs" '.obfs={type:"salamander",password:$pw}' "$f" > "$tmp" && mv "$tmp" "$f" || return 1; fi
  fi
  fi
 }
 probe() (
- local ob=$1 expected=${2:-} w pid='' p ip; w=$(mktemp -d); trap '[[ -z $pid ]] || { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; }; rm -rf "$w"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+ w=''; pid=''
+ local ob=$1 expected=${2:-} p ip; w=$(mktemp -d) || exit 1; trap '[[ -z ${pid:-} ]] || { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; }; [[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
  for p in 10889 10890 10891 10892; do [[ -z $(ss -H -lnt "sport = :$p") ]] && break; done; [[ -z $(ss -H -lnt "sport = :$p") ]] || exit 1
- jq -n --slurpfile o "$ob" --argjson p "$p" '{log:{level:"debug"},dns:{servers:[{type:"local",tag:"local-dns"}],final:"local-dns"},inbounds:[{type:"mixed",tag:"test-in",listen:"127.0.0.1",listen_port:$p}],outbounds:[$o[0]],route:{default_domain_resolver:"local-dns",final:$o[0].tag}}' > "$w/config.json" || exit 1
+ jq -n --slurpfile o "$ob" --argjson p "$p" '{log:{level:"debug"},dns:{servers:[{type:"local",tag:"local-dns"}],final:"local-dns"},inbounds:[{type:"mixed",tag:"test-in",listen:"127.0.0.1",listen_port:$p}],outbounds:[($o[0]|if .server then .domain_resolver={server:"local-dns",strategy:"ipv4_only"} else . end)],route:{default_domain_resolver:"local-dns",final:$o[0].tag}}' > "$w/config.json" || exit 1
  check "$w/config.json" || exit 1; sing-box run -D "$w" -c "$w/config.json" > "$w/log" 2>&1 & pid=$!; sleep 2; kill -0 "$pid" || { cat "$w/log"; exit 1; }
  for url in https://api.ipify.org https://ipinfo.io/ip; do
  ip=$(curl -fsS --noproxy '' --proxy "socks5h://127.0.0.1:$p" --connect-timeout 12 --max-time 25 "$url") || continue; ip=$(tr -d '[:space:]' <<< "$ip"); echo "出口IP: $ip"; if [[ -z $expected || $expected == "$ip" ]]; then python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1])' "$ip" && exit 0; fi
- done; cat "$w/log"; exit 1
+ done; cat "$w/log"; err '出站连通性或预期出口 IP 校验失败'; exit 1
 )
 legacy_change_relay() (
  local w expected tag; tag=$(relay_tag) || { err "未配置中转出站"; exit 1; }; w=$(mktemp -d); trap 'rm -rf "$w"' EXIT; jq -e --arg tag "$tag" '.outbounds[]|select(.tag==$tag)' "$C" > "$w/old" || exit 1; make_relay "$w/new" "$w/old" || exit 1; jq --slurpfile old "$w/old" '.tag=$old[0].tag' "$w/new" > "$w/tagged" && mv "$w/tagged" "$w/new" || exit 1; expected=$(ask '预期落地出口IP（必填）' ''); [[ -n $expected ]] || exit 1; probe "$w/new" "$expected" || exit 1; confirm '测试成功，应用配置?' || exit 0; edit --slurpfile o "$w/new" '(.outbounds[]|select(.tag==$o[0].tag))=$o[0]'
@@ -962,7 +969,60 @@ proxy_list(){ jq -r '.outbounds[]|[.tag,.type,(.server // "-"),(.server_port // 
 select_proxy(){ local t; proxy_list >&2; t=$(ask '出站标签' "${1:-relay-out}") || return 1; jq -e --arg t "$t" 'any(.outbounds[];.tag==$t and (.type=="anytls" or .type=="shadowsocks" or .type=="hysteria2" or .type=="vless" or .type=="snell" or .type=="direct"))' "$C" >/dev/null || { err '出站不存在或类型不支持'; return 1; }; printf '%s' "$t"; }
 proxy_test() ( local t=$1 w; w=$(mktemp -d) || exit 1; trap 'rm -rf "$w"' EXIT; jq -e --arg t "$t" '.outbounds[]|select(.tag==$t)' "$C" > "$w/o" || exit 1; if jq -e 'has("detour")' "$w/o" >/dev/null; then err '链式 detour 出站暂不支持独立测试'; exit 1; fi; jq 'if .server then .domain_resolver={server:"local-dns",strategy:"ipv4_only"} else . end' "$w/o" > "$w/test" || exit 1; probe "$w/test" "${2:-}"; )
 relay(){ local t; t=$(relay_tag 2>/dev/null) || t=$(select_proxy) || return 1; proxy_test "$t" "${1:-}"; }
-proxy_change() ( local op=$1 t w exp; w=$(mktemp -d) || exit 1; trap 'rm -rf "$w"' EXIT; if [[ $op == add ]]; then t=$(ask '新出站唯一标签' relay-out) || exit 1; [[ $t =~ ^[A-Za-z0-9_.-]+$ && $t != direct && $t != reject ]] || exit 1; jq -e --arg t "$t" 'any(.outbounds[];.tag==$t)' "$C" >/dev/null && { err '标签重复'; exit 1; }; make_relay "$w/new" || exit 1; else t=$(select_proxy) || exit 1; jq -e --arg t "$t" '.outbounds[]|select(.tag==$t and .type!="direct")' "$C" > "$w/old" || exit 1; make_relay "$w/new" "$w/old" || exit 1; fi; jq --arg t "$t" '.tag=$t' "$w/new" > "$w/tagged" || exit 1; exp=$(ask '预期出口 IP（回车仅验证连通性）' '') || exit 1; probe "$w/tagged" "$exp" || exit 1; confirm '应用出站配置?' || exit 0; edit --arg t "$t" --slurpfile o "$w/tagged" '.outbounds |= (if any(.[];.tag==$t) then map(if .tag==$t then $o[0] else . end) else .+$o end)'; )
+# Map a newly generated outbound to an existing resolver in the production config.
+proxy_resolver(){
+ local input=$1 output=$2 tag
+ tag=$(jq -er '(.dns.servers//[]|map(.tag//empty)) as $tags | ([.route.default_domain_resolver|if type=="object" then .server else . end,.dns.final]|map(select(type=="string" and .!="")) + ["local-dns"] + $tags) | map(select(. as $t|$tags|index($t)!=null)) | .[0]//empty' "$C" 2>/dev/null) || tag=''
+ if [[ -n $tag ]]; then
+  jq --arg tag "$tag" 'if .server then .domain_resolver={server:$tag,strategy:"ipv4_only"} else . end' "$input" > "$output"
+ else
+  jq 'del(.domain_resolver)' "$input" > "$output"
+ fi
+}
+proxy_change() (
+ w=''
+ local op=$1 t exp choice
+ [[ -s $C ]] || { err '请先初始化服务'; exit 1; }
+ need jq sing-box curl python3 ss || exit 1
+ w=$(mktemp -d) || exit 1; trap '[[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
+ if [[ $op == add ]]; then
+  t=$(ask '新出站唯一标签' relay-out) || exit 1
+  [[ $t =~ ^[A-Za-z0-9_.-]+$ && $t != direct && $t != reject && $t != test-in ]] || { err '标签无效或为保留名称'; exit 1; }
+  if jq -e --arg t "$t" 'any(.outbounds[];.tag==$t)' "$C" >/dev/null; then err '标签重复'; exit 1; fi
+  make_relay "$w/new" || { err '出站参数生成失败，未修改配置'; exit 1; }
+ else
+  t=$(select_proxy) || exit 1
+  jq -e --arg t "$t" '.outbounds[]|select(.tag==$t and .type!="direct")' "$C" > "$w/old" || { err '不能修改该出站'; exit 1; }
+  make_relay "$w/new" "$w/old" || { err '出站参数生成失败，未修改配置'; exit 1; }
+ fi
+ jq -e --arg t "$t" 'select(type=="object" and (.type|type=="string"))|.tag=$t' "$w/new" > "$w/tagged" || { err '出站 JSON 无效'; exit 1; }
+ proxy_resolver "$w/tagged" "$w/resolved" || exit 1
+ if [[ $op == add ]]; then
+  jq --slurpfile o "$w/resolved" '.outbounds += $o' "$C" > "$w/full" || exit 1
+ else
+  jq --arg t "$t" --slurpfile o "$w/resolved" '(.outbounds[]|select(.tag==$t))=$o[0]' "$C" > "$w/full" || exit 1
+ fi
+ echo '正在检查完整配置...'
+ check "$w/full" || { err '完整配置校验失败，未修改正式配置'; exit 1; }
+ msg OK '完整配置校验通过'
+ exp=$(ask '预期出口 IP（回车仅验证连通性）' '') || exit 1
+ if ! probe "$w/resolved" "$exp"; then
+  echo '临时测试失败可能是网络、远端认证、TLS 或 IP 查询站点问题。'
+  if [[ $op != add ]]; then err '修改现有出站必须通过测试，原配置保留'; exit 1; fi
+  echo '可保存为未验证的备用出站；不会切换默认出口或分流规则。'
+  read -rp '仍要保存请输入 SAVE：' choice || exit 1
+  [[ $choice == SAVE ]] || { echo '已取消'; exit 0; }
+ else
+  msg OK '出站连通性测试通过'
+ fi
+ confirm '应用出站配置（将重启 sing-box）?' || exit 0
+ if [[ $op == add ]]; then
+  if jq -e --arg t "$t" 'any(.outbounds[];.tag==$t)' "$C" >/dev/null; then err '标签已存在'; exit 1; fi
+  edit --slurpfile o "$w/resolved" '.outbounds += $o'
+ else
+  edit --arg t "$t" --slurpfile o "$w/resolved" '(.outbounds[]|select(.tag==$t))=$o[0]'
+ fi
+)
 proxy_delete(){ local t; t=$(select_proxy) || return 1; [[ $t != direct ]] || { err '不能删除直连出站'; return 1; }; # conservative reference check, includes saved policies
  if jq -e --arg t "$t" 'del(.outbounds[]|select(.tag==$t)) | any(..|strings; .==$t)' "$C" >/dev/null || { [[ -s $POLICY ]] && jq -e --arg t "$t" 'any(..|strings;.==$t)' "$POLICY" >/dev/null; }; then err '仍被配置或已保存策略引用'; return 1; fi; confirm '删除出站?' && edit --arg t "$t" '.outbounds |= map(select(.tag!=$t))'; }
 set_final(){ local t; t=$(route_target) || return 1; [[ $t != reject ]] || return 1; confirm '修改默认出站?' && edit --arg t "$t" '.route.final=$t'; }
