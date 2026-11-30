@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.3.8
+VERSION=2.3.9
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -98,14 +98,32 @@ ARGO_DROP=/etc/systemd/system/sb-argo.service.d
 ARGO_NET=$ARGO_DROP/network.conf
 # A registration log is historical evidence, not a live connection count.
 argo_metrics(){
- local pid log addr
+ local pid log addr candidate
  pid=$(systemctl show sb-argo.service -p MainPID --value 2>/dev/null) || return 1
  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+ # Discover actual TCP listeners owned by this connector, even after journal rotation.
+ # Convert wildcard addresses to loopback; never query a public metrics endpoint.
+ while IFS= read -r candidate; do
+  [[ -n $candidate ]] || continue
+  if curl --noproxy '*' -fsS --connect-timeout 1 --max-time 1 "http://$candidate/metrics" 2>/dev/null | grep -E '^cloudflared_tunnel_ha_connections([ {]|$)' >/dev/null; then
+   printf '%s\n' "$candidate"; return 0
+  fi
+ done < <(ss -H -lntp 2>/dev/null | python3 -c 'import sys,re
+pid=sys.argv[1]
+for line in sys.stdin:
+ if not re.search(r"\bpid="+pid+r"[,)]",line): continue
+ a=line.split()[3]; host,sep,port=a.rpartition(":")
+ if not sep or not port.isdigit(): continue
+ if host in ("127.0.0.1","0.0.0.0","*"): print("127.0.0.1:"+port)
+ if host in ("[::1]","[::]","::","*"): print("[::1]:"+port)' "$pid")
+ # Fallback to current process journal if socket ownership is unavailable.
  log=$(journalctl -u sb-argo.service "_PID=$pid" -b --no-pager -o cat 2>/dev/null) || return 1
- addr=$(sed -nE 's/.*Starting metrics server on (127\.0\.0\.1:[0-9]+)\/metrics.*/\1/p' <<< "$log" | tail -1)
+ addr=$(sed -nE 's/.*Starting metrics server on (127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]):([0-9]+)\/metrics.*/\1:\2/p' <<< "$log" | tail -1)
  [[ -n $addr ]] || return 1
+ case $addr in 0.0.0.0:*) addr="127.0.0.1:${addr##*:}";; '[::]:'*) addr="[::1]:${addr##*:}";; esac
  printf '%s\n' "$addr"
 }
+
 argo_ready(){
  local addr
  systemctl is-active --quiet sb-argo.service || return 1
@@ -2583,12 +2601,12 @@ manager_status(){
   args=$(systemctl show sb-argo.service -p ExecStart --value 2>/dev/null)
   proto=$(sed -nE 's/.*--protocol[ =]+(auto|quic|http2)([ ;]|$).*/\1/p' <<< "$args"); proto=${proto:-auto}
   edge=$(sed -nE 's/.*--edge-ip-version[ =]+(auto|4|6)([ ;]|$).*/\1/p' <<< "$args"); edge=${edge:-默认}
-  if met=$(timeout 1 bash -c 'pid=$(systemctl show sb-argo.service -p MainPID --value); [[ $pid =~ ^[1-9][0-9]*$ ]] || exit 1; journalctl -u sb-argo.service "_PID=$pid" -b --no-pager -o cat | sed -nE "s/.*Starting metrics server on (127\.0\.0\.1:[0-9]+)\/metrics.*/\1/p" | tail -1' 2>/dev/null) && [[ $met =~ ^127\.0\.0\.1:[0-9]+$ ]]; then
-   ready=$(curl --noproxy '*' -s --max-time 1 -o /dev/null -w '%{http_code}' "http://$met/ready" 2>/dev/null) || ready=''
-   case $ready in 200) argo='健康';; 503) argo='不健康';; esac
-   raw=$(curl --noproxy '*' -fsS --max-time 1 "http://$met/metrics" 2>/dev/null | awk '$1=="cloudflared_tunnel_ha_connections"{print $2;exit}')
+  if met=$(argo_metrics); then
+   ready=$(curl --noproxy '*' -s --connect-timeout 1 --max-time 2 -o /dev/null -w '%{http_code}' "http://$met/ready" 2>/dev/null) || ready=''
+   case $ready in 200) argo='健康';; 503) argo='不健康';; *) argo='运行/探测失败';; esac
+   raw=$(curl --noproxy '*' -fsS --connect-timeout 1 --max-time 2 "http://$met/metrics" 2>/dev/null | awk '$1=="cloudflared_tunnel_ha_connections"{print $2;exit}') || raw=''
    [[ $raw =~ ^[0-9]+$ ]] && live=$raw
-  fi
+  else argo='运行/Metrics未找到'; fi
  elif [[ -e $ARGO_UNIT ]]; then argo='未运行'; fi
  systemctl is-enabled --quiet sb-cert-renew.timer 2>/dev/null && timer='开'
  if command -v fail2ban-client >/dev/null; then
