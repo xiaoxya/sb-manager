@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.3.9
+VERSION=2.3.10
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -59,6 +59,56 @@ ui_prompt(){ if [[ -t 2 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then pr
 msg(){ printf '\n[%s] %s\n' "$1" "$2"; }
 err(){ msg ERROR "$*" >&2; return 1; }
 ask(){ local a; read -rp "$1 [$2]: " a || return 1; printf '%s' "${a:-$2}"; }
+# Numbered choices: display on stderr so command substitutions return only the value.
+# Input rows are TSV: value first, followed by optional display metadata.
+choose_existing(){
+ local prompt=$1 default=$2 rows=$3 line val input i=0 idx default_index=''
+ local -a vals=()
+ [[ -n $rows ]] || { err '没有可选项目'; return 1; }
+ while IFS= read -r line; do
+  [[ -n $line ]] || continue
+  val=${line%%$'\t'*}
+  [[ -n $val ]] || continue
+  vals+=("$val")
+  ((i+=1))
+  printf '%02d  %s\n' "$i" "$line" >&2
+  [[ $val != "$default" ]] || default_index=$i
+ done <<< "$rows"
+ ((i>0)) || { err '没有可选项目'; return 1; }
+ printf '00  返回 / 取消\n' >&2
+ while true; do
+  input=$(ask "$prompt（编号或名称）" "$default_index") || return 1
+  [[ $input != 0 && $input != 00 ]] || return 1
+  if [[ $input =~ ^[0-9]{1,7}$ ]]; then
+   idx=$((10#$input))
+   if ((idx>=1 && idx<=i)); then printf '%s' "${vals[idx-1]}"; return 0; fi
+  else
+   for val in "${vals[@]}"; do
+    if [[ $input == "$val" ]]; then printf '%s' "$val"; return 0; fi
+   done
+  fi
+  err '无效选择，请输入列表编号或完整名称' || :
+ done
+}
+select_inbound(){
+ local rows
+ rows=$(jq -r '.inbounds[]?|[.tag,.type,(.listen_port//"-")]|@tsv' "$C") || return 1
+ choose_existing "${1:-入站}" "${2:-}" "$rows"
+}
+select_ruleset(){
+ local rows
+ rows=$(jq -r '.route.rule_set[]?|[.tag,.type]|@tsv' "$C") || return 1
+ choose_existing '规则集' '' "$rows"
+}
+select_backup(){
+ local kind=$1 d rows=''
+ for d in "$B"/*; do
+  [[ -d $d ]] || continue
+  case $kind in config) [[ -f $d/sing-box/config.json ]] || continue;; cert) [[ -s $d/sing-box/cert/fullchain.pem && -s $d/sing-box/cert/server.key ]] || continue;; esac
+  rows+="$d"$'\n'
+ done
+ choose_existing '备份目录' '' "$rows"
+}
 secret(){ local a; read -rsp "$1: " a || { echo >&2; return 1; }; echo >&2; printf '%s' "$a"; }
 confirm(){ local a; read -rp "$1 [y/N]: " a; [[ $a == y || $a == Y ]]; }
 need(){ local x; for x in "$@"; do command -v "$x" >/dev/null || { err "缺少 $x，请先安装依赖"; return 1; }; done; }
@@ -967,8 +1017,9 @@ monitor_speed() (
  local iface default
  need ip python3 || exit 1
  default=$(ip -4 route show default | awk 'NR==1{for(i=1;i<NF;i++)if($i=="dev"){print $(i+1);exit}}')
- ip -br link
- iface=$(ask '网卡名称' "${default:-eth0}") || exit 1
+ local rows
+ rows=$(ip -br link | awk '{sub(/@.*/,"",$1);print $1 "\t" $2}') || exit 1
+ iface=$(choose_existing '网卡' "${default:-eth0}" "$rows") || exit 1
  [[ $iface =~ ^[A-Za-z0-9_.:-]+$ && -r /sys/class/net/$iface/statistics/rx_bytes && -r /sys/class/net/$iface/statistics/tx_bytes ]] || { err '网卡不存在'; exit 1; }
  echo '网卡总流量（包含非代理业务）；Ctrl+C 返回'
  python3 -c 'import sys,time,pathlib
@@ -1012,8 +1063,8 @@ monitor(){
  done
 }
 
-restore(){ local f; ls -1d "$B"/* 2>/dev/null; f=$(ask '输入完整备份目录' ''); [[ -f $f/sing-box/config.json ]] || return 1; confirm '恢复 JSON（证书需与备份一致）?' && apply "$f/sing-box/config.json"; }
-change_port(){ local tag p; jq -r '.inbounds[]|"\(.tag) \(.listen_port)"' "$C"; tag=$(ask '入站标签' anytls-in); jq -e --arg t "$tag" 'any(.inbounds[];.tag==$t)' "$C" >/dev/null || return 1; p=$(ask '内部监听端口' ''); port "$p" || return 1; edit --arg t "$tag" --argjson p "$((10#$p))" '(.inbounds[]|select(.tag==$t)|.listen_port)=$p'; }
+restore(){ local f; f=$(select_backup config); [[ -f $f/sing-box/config.json ]] || return 1; confirm '恢复 JSON（证书需与备份一致）?' && apply "$f/sing-box/config.json"; }
+change_port(){ local tag p; tag=$(select_inbound '修改监听端口的入站' anytls-in); jq -e --arg t "$tag" 'any(.inbounds[];.tag==$t)' "$C" >/dev/null || return 1; p=$(ask '内部监听端口' ''); port "$p" || return 1; edit --arg t "$tag" --argjson p "$((10#$p))" '(.inbounds[]|select(.tag==$t)|.listen_port)=$p'; }
 ntp(){ case $(virt) in podman|docker|lxc|openvz|container*) echo '容器时间由宿主机管理'; date -u;; *) local existed=0; dpkg-query -W -f='${db:Status-Status}' systemd-timesyncd 2>/dev/null | grep -qx installed && existed=1; apt-get install -y systemd-timesyncd || return 1; if (( ! existed )); then install -d -m 700 /var/lib/sb-manager && touch /var/lib/sb-manager/timesyncd-installed || return 1; fi; systemctl enable --now systemd-timesyncd; timedatectl status;; esac; }
 diagnose(){ cat /etc/os-release; virt; date -u; sing-box version; systemctl status sing-box --no-pager; ss -lntup; df -h /; jq '.outbounds[]|select(.type=="anytls" or .type=="shadowsocks" or .type=="hysteria2" or .type=="vless" or .type=="snell")|del(.password,.obfs.password,.uuid,.psk,.userkey)' "$C"; journalctl -u sing-box -n 20 --no-pager; }
 tls_target(){ local t; t=$(ask 'REALITY目标域名' www.apple.com); timeout 10 openssl s_client -connect "$t:443" -servername "$t" -tls1_3 -brief </dev/null; if confirm '修改 REALITY 目标?'; then edit --arg t "$t" '(.inbounds[]|select(.tag=="vless-reality-in")|.tls.server_name)=$t|(.inbounds[]|select(.tag=="vless-reality-in")|.tls.reality.handshake.server)=$t'; fi; }
@@ -1026,16 +1077,21 @@ relay_tag(){ jq -er '[.outbounds[]? | select(.tag=="relay-out" or .tag=="taiwan-
 init_menu(){ local n; echo '1. 入口中转（智能分流）'; echo '2. 落地服务（独立节点及中转接收）'; echo '0. 返回'; read -rp "$(ui_prompt '请选择操作：')" n || return; case $n in 1) init_role entry;; 2) init_role landing;; 0) return 0;; *) err '无效选项';; esac; }
 route_list(){ jq -r '"默认出站: \(.route.final // "未设置")", "--- 路由规则（索引从0开始，按顺序匹配） ---", ((.route.rules // [])|to_entries[]|"\(.key): \(.value|tojson)"), "--- 规则集 ---", ((.route.rule_set // [])[]|"\(.tag): \(.type) \(.url // .path // "")"), "--- 出站 ---", (.outbounds[]|"\(.tag) [\(.type)]")' "$C"; }
 route_index(){ [[ $1 =~ ^(0|[1-9][0-9]{0,6})$ ]] && (( $1 < $(jq '.route.rules // [] | length' "$C") )); }
-route_target(){ local t; jq -r '.outbounds[]|"\(.tag) [\(.type)]"' "$C" >&2; t=$(ask '目标出站标签（或 reject）' direct) || return 1; if [[ $t != reject ]]; then jq -e --arg t "$t" 'any(.outbounds[]; .tag==$t)' "$C" >/dev/null || return 1; fi; printf '%s' "$t"; }
-route_build(){ local k v t a; k=$(ask '匹配类型 domain/domain_suffix/domain_keyword/domain_regex/ip_cidr/rule_set' domain_suffix) || return 1; case $k in domain|domain_suffix|domain_keyword|domain_regex|ip_cidr|rule_set) ;; *) err '不支持的匹配类型'; return 1;; esac; v=$(ask '匹配值，多个用英文逗号分隔' '') || return 1; a=$(jq -cn --arg v "$v" '$v|split(",")|map(gsub("^\\s+|\\s+$";""))|map(select(length>0))') || return 1; [[ $a != '[]' ]] || return 1; if [[ $k == ip_cidr ]]; then python3 -c 'import ipaddress,json,sys; [ipaddress.ip_network(x,strict=False) for x in json.loads(sys.argv[1])]' "$a" || return 1; fi; if [[ $k == rule_set ]]; then jq -e --argjson a "$a" '(.route.rule_set // [] | map(.tag)) as $tags | all($a[]; . as $x | $tags|index($x)!=null)' "$C" >/dev/null || { err '规则集不存在'; return 1; }; fi; t=$(route_target) || return 1; jq -cn --arg k "$k" --argjson a "$a" --arg t "$t" '{($k):$a} + (if $t=="reject" then {action:"reject"} else {action:"route",outbound:$t} end)'; }
+route_target(){
+ local rows
+ rows=$(jq -r '.outbounds[]|[.tag,.type]|@tsv' "$C") || return 1
+ if [[ "${1:-}" != final ]]; then rows+=$'\nreject\t拒绝连接'; fi
+ choose_existing '目标出站' direct "$rows"
+}
+route_build(){ local k v t a; k=$(ask '匹配类型 domain/domain_suffix/domain_keyword/domain_regex/ip_cidr/rule_set' domain_suffix) || return 1; case $k in domain|domain_suffix|domain_keyword|domain_regex|ip_cidr|rule_set) ;; *) err '不支持的匹配类型'; return 1;; esac; if [[ $k == rule_set ]]; then v=$(select_ruleset) || return 1; else v=$(ask '匹配值，多个用英文逗号分隔' '') || return 1; fi; a=$(jq -cn --arg v "$v" '$v|split(",")|map(gsub("^\\s+|\\s+$";""))|map(select(length>0))') || return 1; [[ $a != '[]' ]] || return 1; if [[ $k == ip_cidr ]]; then python3 -c 'import ipaddress,json,sys; [ipaddress.ip_network(x,strict=False) for x in json.loads(sys.argv[1])]' "$a" || return 1; fi; if [[ $k == rule_set ]]; then jq -e --argjson a "$a" '(.route.rule_set // [] | map(.tag)) as $tags | all($a[]; . as $x | $tags|index($x)!=null)' "$C" >/dev/null || { err '规则集不存在'; return 1; }; fi; t=$(route_target) || return 1; jq -cn --arg k "$k" --argjson a "$a" --arg t "$t" '{($k):$a} + (if $t=="reject" then {action:"reject"} else {action:"route",outbound:$t} end)'; }
 legacy_route_manage(){ local n i j r t url fmt interval; [[ -s $C ]] || { err '请先初始化'; return 1; }; while true; do ui_menu_title '分流规则管理'; columns '1 查看规则及出站|2 添加规则|3 修改规则|4 删除规则|5 调整规则顺序' '6 添加远程规则集|7 删除未引用规则集|8 设置默认出站|0 返回'; read -rp "$(ui_prompt '请选择操作：')" n || return; case $n in
 1) route_list;;
 2) route_list; r=$(route_build) || { ui_pause || return; continue; }; i=$(ask '插入索引（在指定规则之前）' "$(jq '(.route.rules // []) | ([to_entries[] | select(.value.action!="sniff" and (.value.ip_is_private!=true or .value.action!="reject")) | .key][0] // length)' "$C")") || { ui_pause || return; continue; }; [[ $i =~ ^(0|[1-9][0-9]{0,6})$ ]] && ((i <= $(jq '.route.rules // [] | length' "$C"))) || { err '索引无效'; { ui_pause || return; continue; }; }; confirm '应用新规则（将重启服务）?' && edit --argjson i "$i" --argjson r "$r" '.route.rules=((.route.rules // [])| .[:$i]+[$r]+.[$i:])';;
 3|4) route_list; i=$(ask '规则索引' '') || { ui_pause || return; continue; }; route_index "$i" || { err '索引无效'; { ui_pause || return; continue; }; }; if jq -e --argjson i "$i" '.route.rules[$i]|(.action=="sniff" or .action=="resolve" or .ip_is_private==true)' "$C" >/dev/null; then confirm '这是基础安全/解析规则，仍然修改或删除?' || { ui_pause || return; continue; }; fi; if [[ $n == 3 ]]; then r=$(route_build) || { ui_pause || return; continue; }; confirm '替换该规则?' && edit --argjson i "$i" --argjson r "$r" '.route.rules[$i]=$r'; else confirm '删除该规则?' && edit --argjson i "$i" 'del(.route.rules[$i])'; fi;;
 5) route_list; i=$(ask '原索引' '') || { ui_pause || return; continue; }; j=$(ask '移动后索引' '') || { ui_pause || return; continue; }; route_index "$i" && route_index "$j" || { err '索引无效'; { ui_pause || return; continue; }; }; confirm '调整顺序（可能改变安全策略及匹配结果）?' && edit --argjson i "$i" --argjson j "$j" '.route.rules |= (.[$i] as $r | del(.[$i]) | .[:$j]+[$r]+.[$j:])';;
 6) t=$(ask '规则集唯一标签' '') || { ui_pause || return; continue; }; [[ $t =~ ^[a-zA-Z0-9_.-]+$ ]] || { ui_pause || return; continue; }; jq -e --arg t "$t" 'any(.route.rule_set[]?; .tag==$t)' "$C" >/dev/null && { err '标签已存在'; { ui_pause || return; continue; }; }; url=$(ask 'HTTPS 规则集 URL' '') || { ui_pause || return; continue; }; [[ $url == https://* ]] || { ui_pause || return; continue; }; fmt=$(ask '格式 binary/source' binary) || { ui_pause || return; continue; }; [[ $fmt == binary || $fmt == source ]] || { ui_pause || return; continue; }; interval=$(ask '更新周期' 24h) || { ui_pause || return; continue; }; confirm '添加规则集（之后使用添加规则绑定出站）?' && edit --arg t "$t" --arg u "$url" --arg f "$fmt" --arg d "$interval" '.http_clients=((.http_clients // []) | if any(.[]; .tag=="rule-download") then . else .+[{tag:"rule-download"}] end) | .route.default_http_client=(.route.default_http_client // "rule-download") | .route.rule_set=((.route.rule_set // [])+[{type:"remote",tag:$t,url:$u,format:$f,update_interval:$d}])';;
-7) route_list; t=$(ask '待删除规则集标签' '') || { ui_pause || return; continue; }; jq -e --arg t "$t" 'any(.route.rule_set[]?; .tag==$t)' "$C" >/dev/null || { ui_pause || return; continue; }; if { [[ -s $POLICY ]] && jq -e --arg t "$t" 'any(..|strings;.==$t)' "$POLICY" >/dev/null; } || jq -e --arg t "$t" 'any((.route.rules,.dns.rules)|..|objects|.rule_set? // empty; if type=="array" then index($t)!=null else .==$t end)' "$C" >/dev/null; then err '规则集仍被引用，请先删除或修改引用规则'; { ui_pause || return; continue; }; fi; confirm '删除规则集?' && edit --arg t "$t" '.route.rule_set |= map(select(.tag!=$t))';;
-8) t=$(route_target) || { ui_pause || return; continue; }; [[ $t != reject ]] || { err '默认出站必须是已有标签'; { ui_pause || return; continue; }; }; confirm '修改默认出站（所有未匹配流量）?' && edit --arg t "$t" '.route.final=$t';;
+7) t=$(select_ruleset) || { ui_pause || return; continue; }; jq -e --arg t "$t" 'any(.route.rule_set[]?; .tag==$t)' "$C" >/dev/null || { ui_pause || return; continue; }; if { [[ -s $POLICY ]] && jq -e --arg t "$t" 'any(..|strings;.==$t)' "$POLICY" >/dev/null; } || jq -e --arg t "$t" 'any((.route.rules,.dns.rules)|..|objects|.rule_set? // empty; if type=="array" then index($t)!=null else .==$t end)' "$C" >/dev/null; then err '规则集仍被引用，请先删除或修改引用规则'; { ui_pause || return; continue; }; fi; confirm '删除规则集?' && edit --arg t "$t" '.route.rule_set |= map(select(.tag!=$t))';;
+8) t=$(route_target final) || { ui_pause || return; continue; }; [[ $t != reject ]] || { err '默认出站必须是已有标签'; { ui_pause || return; continue; }; }; confirm '修改默认出站（所有未匹配流量）?' && edit --arg t "$t" '.route.final=$t';;
 0) return 0;; *) err '无效选项';; esac; ui_pause || return; done; }
 
 legacy_menu(){ while true; do cat <<MENU
@@ -1107,7 +1163,11 @@ else:
 }
 init_menu(){ local n; ui_menu_title '初始化 sing-box 服务'; columns '01 独立代理（单 VPS）|02 入口中转|03 落地服务|00 返回' ''; read -rp "$(ui_prompt '请选择操作：')" n || return; case $n in 1|01) init_role standalone;; 2|02) init_role entry;; 3|03) init_role landing;; 0|00) return;; *) err '无效选项';; esac; }
 proxy_list(){ jq -r '.outbounds[]|[.tag,.type,(.server // "-"),(.server_port // "-")]|@tsv' "$C"; }
-select_proxy(){ local t; proxy_list >&2; t=$(ask '出站标签' "${1:-relay-out}") || return 1; jq -e --arg t "$t" 'any(.outbounds[];.tag==$t and (.type=="anytls" or .type=="shadowsocks" or .type=="hysteria2" or .type=="vless" or .type=="snell" or .type=="direct"))' "$C" >/dev/null || { err '出站不存在或类型不支持'; return 1; }; printf '%s' "$t"; }
+select_proxy(){
+ local rows
+ rows=$(jq -r '.outbounds[]|select(.type=="anytls" or .type=="shadowsocks" or .type=="hysteria2" or .type=="vless" or .type=="snell" or .type=="direct")|[.tag,.type,(.server//"-"),(.server_port//"-")]|@tsv' "$C") || return 1
+ choose_existing '出站' "${1:-relay-out}" "$rows"
+}
 proxy_test() ( local t=$1 w; w=$(mktemp -d) || exit 1; trap 'rm -rf "$w"' EXIT; jq -e --arg t "$t" '.outbounds[]|select(.tag==$t)' "$C" > "$w/o" || exit 1; if jq -e 'has("detour")' "$w/o" >/dev/null; then err '链式 detour 出站暂不支持独立测试'; exit 1; fi; jq 'if .server then .domain_resolver={server:"local-dns",strategy:"ipv4_only"} else . end' "$w/o" > "$w/test" || exit 1; probe "$w/test" "${2:-}"; )
 relay(){ local t; t=$(relay_tag 2>/dev/null) || t=$(select_proxy) || return 1; proxy_test "$t" "${1:-}"; }
 # Map a newly generated outbound to an existing resolver in the production config.
@@ -1166,7 +1226,7 @@ proxy_change() (
 )
 proxy_delete(){ local t; t=$(select_proxy) || return 1; [[ $t != direct ]] || { err '不能删除直连出站'; return 1; }; # conservative reference check, includes saved policies
  if jq -e --arg t "$t" 'del(.outbounds[]|select(.tag==$t)) | any(..|strings; .==$t)' "$C" >/dev/null || { [[ -s $POLICY ]] && jq -e --arg t "$t" 'any(..|strings;.==$t)' "$POLICY" >/dev/null; }; then err '仍被配置或已保存策略引用'; return 1; fi; confirm '删除出站?' && edit --arg t "$t" '.outbounds |= map(select(.tag!=$t))'; }
-set_final(){ local t; t=$(route_target) || return 1; [[ $t != reject ]] || return 1; confirm '修改默认出站?' && edit --arg t "$t" '.route.final=$t'; }
+set_final(){ local t; t=$(route_target final) || return 1; [[ $t != reject ]] || return 1; confirm '修改默认出站?' && edit --arg t "$t" '.route.final=$t'; }
 # Parse supported share URLs from stdin. Credentials are not command arguments.
 parse_share_link(){
  python3 -c '
@@ -1391,7 +1451,7 @@ proxy_export() (
  w=$(mktemp -d) || exit 1; trap 'rm -rf "$w"' EXIT
  case $scope in
  single)
-  proxy_list; tag=$(ask '出站标签' '') || exit 1
+  tag=$(choose_existing '导出出站' '' "$(proxy_list)") || exit 1
   jq -e --arg t "$tag" '[.outbounds[]|select(.tag==$t)]|select(length==1)' "$C" > "$w/selected" || { err '出站不存在或标签不唯一'; exit 1; };;
  all) jq -e '.outbounds|select(type=="array" and length>0)' "$C" > "$w/selected" || exit 1;;
  *) err '无效范围'; exit 1;;
@@ -1782,8 +1842,7 @@ inbound_add() (
 inbound_delete(){
  local t
  [[ -s $C ]] || return 1
- inbound_list
- t=$(ask '待删除入站标签' '') || return 1
+ t=$(select_inbound '待删除入站' '') || return 1
  jq -e --arg t "$t" 'any(.inbounds[];.tag==$t)' "$C" >/dev/null || { err '入站不存在'; return 1; }
  [[ $(jq '.inbounds|length' "$C") -gt 1 ]] || { err '至少保留一个入站'; return 1; }
  if jq -e --arg t "$t" 'del(.inbounds[]|select(.tag==$t))|any(..|strings;.==$t)' "$C" >/dev/null || { [[ -s $POLICY ]] && jq -e --arg t "$t" 'any(..|strings;.==$t)' "$POLICY" >/dev/null; }; then err '入站仍被规则或其他配置引用，请先解除引用'; return 1; fi
@@ -2233,8 +2292,12 @@ acme_issue(){
  fi
 }
 acme_select(){
- local domain
- domain=$(ask '证书名称（域名）' '') || return 1
+ local domain d rows=''
+ for d in "$ACME_LIVE"/*; do
+  [[ -s $d/fullchain.pem && -s $d/privkey.pem ]] || continue
+  rows+="${d##*/}"$'\n'
+ done
+ domain=$(choose_existing '证书' '' "$rows") || return 1
  domain=$(acme_domain "$domain") || return 1
  [[ -s $ACME_LIVE/$domain/fullchain.pem && -s $ACME_LIVE/$domain/privkey.pem ]] || { err '证书不存在'; return 1; }
  printf '%s' "$domain"
@@ -2319,8 +2382,7 @@ acme_import(){
 }
 acme_restore(){
  local dir
- ls -1d "$B"/* 2>/dev/null || :
- dir=$(ask '备份目录完整路径' '') || return 1
+ dir=$(select_backup cert) || return 1
  [[ -s $dir/sing-box/cert/fullchain.pem && -s $dir/sing-box/cert/server.key ]] || { err '备份没有完整证书'; return 1; }
  acme_deploy_pair "$dir/sing-box/cert/fullchain.pem" "$dir/sing-box/cert/server.key" '' manual
 }
