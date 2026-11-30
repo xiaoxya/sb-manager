@@ -987,6 +987,7 @@ node_show_links() (
  fi
  while IFS= read -r link; do
   [[ $link =~ ^(vless|anytls|hysteria2|ss|trojan|tuic|socks5|http):// ]] || continue
+  if [[ $link == *'insecure=1'* ]]; then echo '注意：该兼容链接关闭证书验证，建议客户端改用正确证书或 SPKI 固定验证。' >&2; fi
   ((n+=1))
   ui_separator
   printf '节点链接 %02d\n' "$n"
@@ -2453,7 +2454,8 @@ inbound_delete(){
 # Authorized destination-domain profiles; never substitute these for TLS SNI.
 business_domains_choose(){
  local preset value match
- preset=$(choose_existing '业务目的域名预设' douyin $'douyin\t抖音（业务域名）\nmaps\tGoogle Maps\ngrab\tGrab\ncustom\t自定义域名') || return 1
+ preset=${1:-}
+ [[ -n $preset ]] || preset=$(choose_existing '业务目的域名预设' douyin $'douyin\t抖音（业务域名）\nmaps\tGoogle Maps\ngrab\tGrab\ncustom\t自定义域名') || return 1
  case $preset in
   douyin) printf '%s' '{"domain_suffix":["douyin.com"]}';;
   maps) printf '%s' '{"domain":["maps.google.com"]}';;
@@ -2515,7 +2517,11 @@ business_guard(){
     ($b[1].value.action=="route" and ($b[1].value|((.domain//[])+(.domain_suffix//[])|length)>0)) and
     $b[2].value=={inbound:[$t],action:"reject"} and
     $b[1].key==$b[0].key+1 and $b[2].key==$b[1].key+1 and
-    all($r[:$b[0].key][]; . as $p | ($p.action=="reject" or ($p.inbound|type=="array" and length==1 and (.[0] as $x|$tags|index($x)!=null)))))
+    all($r[:$b[0].key][]; . as $p | ($p.action=="reject" or ($p.inbound|type=="array" and length==1 and (.[0] as $x|$tags|index($x)!=null)))) and
+    all($r[($b[2].key+1):][]; . as $p |
+      ($p.action!="reject" or
+       $p=={"ip_is_private":true,"action":"reject"} or
+       ($p.inbound|type=="array" and length==1 and (.[0] as $x|$tags|index($x)!=null)))))
  ' "$1" >/dev/null
 }
 business_select(){
@@ -2557,13 +2563,42 @@ business_delete() (
  cmp -s "$C" "$w/base" || exit 1
  apply "$w/new"
 )
+business_domain_update() (
+ w=''
+ local tag=$1 op=$2 preset=${3:-} current domains target selection rows added
+ umask 077
+ w=$(mktemp -d) || exit 1
+ trap '[[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
+ cp "$C" "$w/base" || exit 1
+ current=$(jq -ce --arg t "$tag" '[.route.rules[]?|select(.inbound==[$t] and .action=="route")]|select(length==1)|.[0]' "$w/base") || exit 1
+ target=$(jq -er .outbound <<< "$current") || exit 1
+ domains=$(jq -c '{domain:(.domain//[]),domain_suffix:(.domain_suffix//[])}' <<< "$current") || exit 1
+ case $op in
+ add)
+  added=$(business_domains_choose "$preset") || exit 0
+  domains=$(jq -cn --argjson a "$domains" --argjson b "$added" '{domain:($a.domain+($b.domain//[])|unique),domain_suffix:($a.domain_suffix+($b.domain_suffix//[])|unique)}|with_entries(select(.value|length>0))') || exit 1;;
+ delete)
+  rows=$(jq -r 'to_entries[]|.key as $k|.value[]|[($k+":"+.),$k,.]|@tsv' <<< "$domains") || exit 1
+  selection=$(choose_existing '删除业务域名' '' "$rows") || exit 0
+  domains=$(jq -ce --arg key "${selection%%:*}" --arg val "${selection#*:}" '.[$key]|=map(select(.!=$val))|with_entries(select(.value|length>0))|select(length>0)' <<< "$domains") || { err '至少保留一个业务域名'; exit 1; };;
+ *) exit 1;;
+ esac
+ jq -e '[.domain[]?,.domain_suffix[]?]|length<=100' <<< "$domains" >/dev/null || { err '业务域名最多100个'; exit 1; }
+ business_rules_build "$w/base" "$tag" "$domains" "$target" > "$w/new" || exit 1
+ printf '节点：%s\n业务出站：%s\n' "$tag" "$target"
+ jq . <<< "$domains"
+ confirm '应用业务域名变更（重启服务）？' || exit 0
+ cmp -s "$C" "$w/base" || { err '配置已变化，请重试'; exit 1; }
+ apply "$w/new"
+)
 business_dns_test(){
- local tag=$1 d
+ local tag=$1 d result rc=0
  echo '检测业务目的域名的系统 DNS，不判断计费或代理出口。'
  while IFS= read -r d; do
   printf '%s\n' "$d"
-  if timeout 8 getent ahosts "$d" | head -n 3; then :; else echo '[FAIL] DNS'; fi
+  if result=$(timeout 8 getent ahosts "$d") && [[ -n $result ]]; then printf '%s\n' "$result" | sed -n '1,3p'; echo '[PASS] DNS'; else echo '[FAIL] DNS'; rc=1; fi
  done < <(jq -r --arg t "$tag" '.route.rules[]?|select(.inbound==[$t] and .action=="route")|(.domain//[])+(.domain_suffix//[])|.[]' "$C")
+ return "$rc"
 }
 business_domain_menu(){
  local t n
@@ -2571,9 +2606,19 @@ business_domain_menu(){
  while true; do
   ui_menu_title '业务域名管理'
   business_domain_list "$t"
-  columns '01 抖音 / Google Maps / Grab 及自定义预设|02 替换业务域名与出站' '03 查看业务域名|04 DNS 检测|00 返回'
+  columns '◆ 内置业务预设|01 添加抖音业务域名|02 添加 Google Maps|03 添加 Grab|04 添加自定义域名' '◆ 域名维护|05 查看域名列表|06 添加业务域名|07 删除业务域名|08 DNS 检测'
+  ui_separator; columns '00 返回' ''; ui_separator
   read -rp "$(ui_prompt '请选择操作：')" n || return
-  case $n in 1|01|2|02) business_domain_edit "$t";; 3|03) business_domain_list "$t";; 4|04) business_dns_test "$t";; 0|00) return;; *) err '无效选项';; esac
+  case $n in
+   1|01) business_domain_update "$t" add douyin;;
+   2|02) business_domain_update "$t" add maps;;
+   3|03) business_domain_update "$t" add grab;;
+   4|04) business_domain_update "$t" add custom;;
+   5|05) business_domain_list "$t";;
+   6|06) business_domain_update "$t" add;;
+   7|07) business_domain_update "$t" delete;;
+   8|08) business_dns_test "$t";;
+   0|00) return;; *) err '无效选项';; esac
   ui_pause || return
  done
 }
@@ -2583,10 +2628,20 @@ business_health(){
  p=$(jq -er --arg t "$t" '.inbounds[]|select(.tag==$t)|.listen_port' "$C") || return 1
  addr=$(jq -r --arg t "$t" '.inbounds[]|select(.tag==$t)|.listen' "$C")
  sni=$(jq -r --arg t "$t" '.inbounds[]|select(.tag==$t)|.tls.server_name//empty' "$C")
+ local sockets
  echo 'TCP 监听（不证明公网可达或代理认证）：'
- ss -H -lnt "sport = :$p"
- business_dns_test "$t"
+ sockets=$(ss -H -lnt "sport = :$p") || return 1
+ [[ -n $sockets ]] || { err '没有检测到 TCP 监听'; return 1; }
+ printf '%s\n' "$sockets"
+ business_dns_test "$t" || return 1
  echo 'TLS 使用节点自身证书；业务域名不用于替代节点 SNI。'
+ local c k
+ c=$(jq -r --arg t "$t" '.inbounds[]|select(.tag==$t)|.tls.certificate_path//empty' "$C")
+ k=$(jq -r --arg t "$t" '.inbounds[]|select(.tag==$t)|.tls.key_path//empty' "$C")
+ if [[ -n $c && -n $k && -n $sni ]]; then
+  acme_pair_check "$c" "$k" && LC_ALL=C openssl x509 -in "$c" -noout -checkhost "$sni" | grep -q 'does match certificate' || { err '证书检查失败'; return 1; }
+  msg OK '节点 TLS 证书有效、私钥及 SNI 匹配（非握手测试）'
+ fi
 }
 business_menu(){
  local n t
