@@ -1860,7 +1860,9 @@ inbound_add() (
  hysteria2|anytls)
   pw=$(inbound_password) || exit 0
   rows=$'self\t独立自签证书\nexisting\t复用已有入站证书\nacme\t复制已有 ACME 证书（独立副本）\nexternal\t复制外部证书文件'
-  certsource=$(choose_existing 'TLS 证书来源' existing "$rows") || exit 0
+  choice=self
+  if jq -e 'any(.inbounds[]?;.tls.certificate_path and .tls.key_path)' "$w/base" >/dev/null; then choice=existing; fi
+  certsource=$(choose_existing 'TLS 证书来源' "$choice" "$rows") || exit 0
   default_sni=proxy.example.com
   case $certsource in
    existing)
@@ -1919,6 +1921,7 @@ inbound_add() (
  ui_menu_title '新入站配置确认'
  printf '协议：%s\n标签：%s\n监听：%s / %s / %s\n证书来源：%s\n路由：继承现有全局策略\n' "$type" "$tag" "$listen" "$p" "$transport" "$certsource"
  [[ -z $sni ]] || printf 'TLS SNI：%s\n' "$sni"
+ [[ $certsource != acme ]] || echo '注意：独立 ACME 副本需要手动更新，现有自动续期只部署共享证书。'
  check "$w/new" || { err '核心不支持该参数或完整配置校验失败'; exit 1; }
  msg OK '完整配置校验通过'
  confirm '确认添加并重启 sing-box？' || exit 0
