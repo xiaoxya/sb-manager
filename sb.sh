@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.4
+VERSION=2.4.5
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -1836,7 +1836,8 @@ HELP
 # DNS transaction validation includes random ID, response flag and question.
 proxy_udp_test() (
  w=''; pid=''
- local tag=$1 p rc count=${2:-3}
+ local tag=$1 p rc count=${2:-3} mode=${3:-new}
+ case $mode in new|reuse|both) ;; *) err '模式必须为 new / reuse / both'; exit 1;; esac
  [[ $count =~ ^[0-9]{1,2}$ ]] && ((10#$count>=1 && 10#$count<=20)) || { err '测试次数必须为1–20'; exit 1; }
  count=$((10#$count))
  need jq python3 sing-box ss || exit 1
@@ -1851,7 +1852,7 @@ proxy_udp_test() (
  check "$w/config.json" || exit 1
  sing-box run -D "$w" -c "$w/config.json" > "$w/log" 2>&1 & pid=$!
  sleep 2; kill -0 "$pid" 2>/dev/null || { err '临时核心启动失败'; exit 1; }
- python3 - "$p" "$count" <<'PYUDP'
+ python3 - "$p" "$count" "$mode" <<'PYUDP'
 import socket,struct,secrets,sys,time
 def exact(s,n):
  data=b""
@@ -1860,12 +1861,15 @@ def exact(s,n):
   if not part: raise OSError("SOCKS control connection closed")
   data+=part
  return data
-def probe(dst):
+from contextlib import contextmanager
+import statistics,math
+@contextmanager
+def session():
  with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=5) as c:
   c.settimeout(8); c.sendall(b"\x05\x01\x00")
   if exact(c,2)!=b"\x05\x00": raise ValueError("SOCKS authentication failed")
   with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as u:
-   u.bind(("127.0.0.1",0)); u.settimeout(8)
+   u.bind(("127.0.0.1",0))
    c.sendall(b"\x05\x03\x00\x01"+socket.inet_aton("127.0.0.1")+struct.pack("!H",u.getsockname()[1]))
    v,r,z,a=exact(c,4)
    if (v,r,z)!=(5,0,0): raise ValueError("UDP ASSOCIATE failed")
@@ -1876,33 +1880,60 @@ def probe(dst):
    port=struct.unpack("!H",exact(c,2))[0]
    if h=="0.0.0.0": h="127.0.0.1"
    if h!="127.0.0.1": raise ValueError("Unexpected non-loopback UDP relay")
-   ident=secrets.randbelow(65536)
-   question=b"\x07example\x03com\x00\x00\x01\x00\x01"
-   query=struct.pack("!6H",ident,0x0100,1,0,0,0)+question
-   start=time.monotonic();u.connect((h,port))
-   u.send(b"\x00\x00\x00\x01"+socket.inet_aton(dst)+b"\x00\x35"+query)
-   data=u.recv(65535)
-   if len(data)<22 or data[:4]!=b"\x00\x00\x00\x01" or data[4:8]!=socket.inet_aton(dst) or data[8:10]!=b"\x00\x35": raise ValueError("Unexpected UDP relay header")
-   payload=data[10:]; rid,flags,qd,an,_,_=struct.unpack("!6H",payload[:12])
-   if rid!=ident or not flags&0x8000 or flags&15 or qd!=1 or an<1 or payload[12:12+len(question)]!=question: raise ValueError("DNS response validation failed")
-   return 1000*(time.monotonic()-start)
-import statistics
-count=int(sys.argv[2]); total=0
-for dst in ("1.1.1.1","8.8.8.8"):
- samples=[]
- for i in range(count):
-  try:
-   ms=probe(dst);samples.append(ms)
-   print(f"[PASS] {dst}:53 #{i+1}/{count} {ms:.1f} ms",flush=True)
-  except (OSError,ValueError,struct.error) as e:
-   print(f"[FAIL] {dst}:53 #{i+1}/{count}: {e}",flush=True)
-  if i+1<count: time.sleep(0.2)
- total+=len(samples)
- print(f"{dst}: success {len(samples)}/{count}; failure {(count-len(samples))*100/count:.1f}%")
- if samples:
-  print(f"  min/avg/max: {min(samples):.1f}/{statistics.mean(samples):.1f}/{max(samples):.1f} ms; median {statistics.median(samples):.1f} ms")
-print(f"UDP DNS success: {total}/{2*count}; independent SOCKS sessions; not UDP throughput or egress IP")
-sys.exit(0 if total==2*count else 1)
+   u.connect((h,port))
+   yield u
+def probe(u,dst):
+ ident=secrets.randbelow(65536)
+ question=b"\x07example\x03com\x00\x00\x01\x00\x01"
+ query=struct.pack("!6H",ident,0x0100,1,0,0,0)+question
+ start=time.monotonic(); deadline=start+8
+ u.send(b"\x00\x00\x00\x01"+socket.inet_aton(dst)+b"\x00\x35"+query)
+ while True:
+  remaining=deadline-time.monotonic()
+  if remaining<=0: raise TimeoutError("DNS response deadline")
+  u.settimeout(remaining);data=u.recv(65535)
+  if len(data)<22 or data[:4]!=b"\x00\x00\x00\x01" or data[4:8]!=socket.inet_aton(dst) or data[8:10]!=b"\x00\x35": continue
+  payload=data[10:]; rid,flags,qd,an,_,_=struct.unpack("!6H",payload[:12])
+  if rid!=ident: continue
+  if not flags&0x8000 or flags&15 or qd!=1 or an<1 or payload[12:12+len(question)]!=question: raise ValueError("DNS response validation failed")
+  return 1000*(time.monotonic()-start)
+count=int(sys.argv[2]); mode=sys.argv[3]; total=0
+modes=("new","reuse") if mode=="both" else (mode,)
+errors=(OSError,ValueError,struct.error)
+for kind in modes:
+ print(f"==== {kind}: {'new SOCKS association per query' if kind=='new' else 'same SOCKS association per target'} ====",flush=True)
+ for dst in ("1.1.1.1","8.8.8.8"):
+  samples=[]; previous=None; diffs=[]
+  def sample(i,u=None):
+   global previous
+   try:
+    if u is None:
+     with session() as sock: ms=probe(sock,dst)
+    else: ms=probe(u,dst)
+    samples.append(ms)
+    if previous is not None: diffs.append(abs(ms-previous))
+    previous=ms
+    print(f"[PASS] {dst}:53 #{i+1}/{count} {ms:.1f} ms",flush=True)
+   except errors as e:
+    previous=None
+    print(f"[FAIL] {dst}:53 #{i+1}/{count}: {e}",flush=True)
+   if i+1<count: time.sleep(0.2)
+  if kind=="reuse":
+   try:
+    with session() as sock:
+     for i in range(count): sample(i,sock)
+   except errors as e: print(f"[FAIL] {dst} association: {e}",flush=True)
+  else:
+   for i in range(count): sample(i)
+  total+=len(samples)
+  print(f"{dst}: success {len(samples)}/{count}; failure {(count-len(samples))*100/count:.1f}%")
+  if samples:
+   p95=sorted(samples)[math.ceil(.95*len(samples))-1]
+   print(f"  min/avg/max: {min(samples):.1f}/{statistics.mean(samples):.1f}/{max(samples):.1f} ms; median {statistics.median(samples):.1f} ms; P95 {p95:.1f} ms")
+   print("  adjacent RTT variation: "+(f"{statistics.mean(diffs):.1f} ms" if diffs else "N/A"))
+expected=2*count*len(modes)
+print(f"UDP DNS success: {total}/{expected}; association reuse does not guarantee remote TLS reuse; not throughput or egress IP")
+sys.exit(0 if total==expected else 1)
 PYUDP
  rc=$?
  exit "$rc"
@@ -1945,7 +1976,7 @@ manager_uri_test() (
  echo '仅验证分享链接解析；未验证第三方客户端或实际网络。'
  exit "$fail"
 )
-proxy_menu(){ local n t; [[ -s $C ]] || return 1; while true; do ui_menu_title '出站节点管理'; proxy_list; columns '01 查看出站详情|02 添加出站|03 修改出站|04 删除出站' '05 测试指定出站|06 设置默认出站|07 测试全部出站|08 分享链接导入|09 导出出站节点|10 中转测试|11 UDP 转发测试|12 协议综合测试|00 返回'; read -rp "$(ui_prompt '请选择操作：')" n || return; case $n in 1|01) t=$(select_proxy) && jq --arg t "$t" '.outbounds[]|select(.tag==$t)|del(.password,.obfs.password,.uuid,.psk,.userkey)' "$C";; 2|02) proxy_change add;; 3|03) proxy_change edit;; 4|04) proxy_delete;; 5|05) t=$(select_proxy) && proxy_test "$t";; 6|06) set_final;; 7|07) while IFS= read -r t; do echo "==== $t ===="; proxy_test "$t" || echo '[FAIL]'; done < <(jq -r '.outbounds[]|select(.type=="direct" or .type=="anytls" or .type=="hysteria2" or .type=="shadowsocks" or .type=="vless" or .type=="snell" or .type=="trojan" or .type=="tuic" or .type=="socks" or .type=="http")|.tag' "$C");; 8|08) proxy_import;; 9|09) proxy_export;; 10) relay;; 11) t=$(select_proxy) && { local samples; samples=$(ask '每个 DNS 测试次数（1–20）' 3) && proxy_udp_test "$t" "$samples"; };; 12) proxy_suite;; 0|00) return;; esac; ui_pause || return; done; }
+proxy_menu(){ local n t; [[ -s $C ]] || return 1; while true; do ui_menu_title '出站节点管理'; proxy_list; columns '01 查看出站详情|02 添加出站|03 修改出站|04 删除出站' '05 测试指定出站|06 设置默认出站|07 测试全部出站|08 分享链接导入|09 导出出站节点|10 中转测试|11 UDP 转发测试|12 协议综合测试|00 返回'; read -rp "$(ui_prompt '请选择操作：')" n || return; case $n in 1|01) t=$(select_proxy) && jq --arg t "$t" '.outbounds[]|select(.tag==$t)|del(.password,.obfs.password,.uuid,.psk,.userkey)' "$C";; 2|02) proxy_change add;; 3|03) proxy_change edit;; 4|04) proxy_delete;; 5|05) t=$(select_proxy) && proxy_test "$t";; 6|06) set_final;; 7|07) while IFS= read -r t; do echo "==== $t ===="; proxy_test "$t" || echo '[FAIL]'; done < <(jq -r '.outbounds[]|select(.type=="direct" or .type=="anytls" or .type=="hysteria2" or .type=="shadowsocks" or .type=="vless" or .type=="snell" or .type=="trojan" or .type=="tuic" or .type=="socks" or .type=="http")|.tag' "$C");; 8|08) proxy_import;; 9|09) proxy_export;; 10) relay;; 11) t=$(select_proxy) && { local samples; samples=$(ask '每个 DNS 测试次数（1–20）' 3) && { local udp_mode; udp_mode=$(choose_existing 'UDP 会话模式' new $'new\t每次新建\nreuse\t复用会话\nboth\t对比测试') && proxy_udp_test "$t" "$samples" "$udp_mode"; }; };; 12) proxy_suite;; 0|00) return;; esac; ui_pause || return; done; }
 # Store disabled rules and mode snapshots outside the native config.
 POLICY=/var/lib/sb-manager/sb-policy.json
 policy_migrate(){
@@ -3330,6 +3361,6 @@ menu(){ local n; while true; do
  ui_pause || return
  done; }
 
-dispatch(){ local n=${1:-}; if [[ $n =~ ^0[0-9]$ ]]; then n=$((10#$n)); fi; case $n in '') menu;; menu) if [[ -z ${2:-} ]]; then menu; elif [[ $2 == 20 ]]; then self_update_cli; else main_choice "$2"; fi;; 35|self-update) self_update_cli;; 99|uninstall-service|uninstall-manager) uninstall_manager_cli;; 36|argo) argo_menu;; argo-stability) argo_stability_menu;; 37|dns) dns_menu;; 38|cert|certificate) acme_menu;; 39|security) security_menu;; security-stats) sec_stats;; core-version) sing-box version;; cert-renew) acme_renew;; syntax-check) manager_syntax;; core-check) manager_core_check;; uri-test) manager_uri_test;; udp-test) [[ -n ${2:-} ]] && proxy_udp_test "$2" "${3:-3}";; env) env_report;; 18|diagnose) env_report; diagnose;; add-snell) inbound_add snell;; 2|init|install-service|inbounds) service_menu;; add-inbound) inbound_add "${2:-anytls}";; delete-inbound) inbound_delete;; 26|bbr) bbr_menu;; init-standalone) init_role standalone;; 10|outbounds) proxy_menu;; import-node|import-outbound) proxy_import;; export-outbound|export-node) proxy_export;; change-relay) proxy_change edit;; test-outbound) [[ -n ${2:-} ]] && proxy_test "$2" "${3:-}";; *) legacy_dispatch "$n" "${@:2}";; esac; }
+dispatch(){ local n=${1:-}; if [[ $n =~ ^0[0-9]$ ]]; then n=$((10#$n)); fi; case $n in '') menu;; menu) if [[ -z ${2:-} ]]; then menu; elif [[ $2 == 20 ]]; then self_update_cli; else main_choice "$2"; fi;; 35|self-update) self_update_cli;; 99|uninstall-service|uninstall-manager) uninstall_manager_cli;; 36|argo) argo_menu;; argo-stability) argo_stability_menu;; 37|dns) dns_menu;; 38|cert|certificate) acme_menu;; 39|security) security_menu;; security-stats) sec_stats;; core-version) sing-box version;; cert-renew) acme_renew;; syntax-check) manager_syntax;; core-check) manager_core_check;; uri-test) manager_uri_test;; udp-test) [[ -n ${2:-} ]] && proxy_udp_test "$2" "${3:-3}" "${4:-new}";; env) env_report;; 18|diagnose) env_report; diagnose;; add-snell) inbound_add snell;; 2|init|install-service|inbounds) service_menu;; add-inbound) inbound_add "${2:-anytls}";; delete-inbound) inbound_delete;; 26|bbr) bbr_menu;; init-standalone) init_role standalone;; 10|outbounds) proxy_menu;; import-node|import-outbound) proxy_import;; export-outbound|export-node) proxy_export;; change-relay) proxy_change edit;; test-outbound) [[ -n ${2:-} ]] && proxy_test "$2" "${3:-}";; *) legacy_dispatch "$n" "${@:2}";; esac; }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then case ${1:-} in -h|--help|help) show_help; exit 0;; -v|--version|version) printf "sb v%s\n" "$VERSION"; exit 0;; esac; [[ $EUID == 0 ]] || { err '请使用 root'; exit 1; }; case ${1:-} in install-manager|self-update|35|uninstall-manager|uninstall-service|99) ;; *) policy_migrate || exit 1;; esac; dispatch "$@"; fi
