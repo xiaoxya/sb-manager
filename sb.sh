@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.3.2
+VERSION=2.3.3
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -1052,7 +1052,12 @@ def parse(raw,tag):
  q=parse_qs(x.query,keep_blank_values=True,strict_parsing=True)
  check(all(len(v)==1 for v in q.values()),"查询参数重复")
  def g(k,d=""): return q.get(k,[d])[0]
- def only(keys): check(set(q)<=set(keys.split()),"包含暂不支持的扩展参数")
+ def only(keys):
+  # Ignore display metadata, not transport or security settings.
+  unknown=set(q)-set(keys.split())-{"name","remarks","remark","ps","group","tag"}
+  if unknown:
+   safe=[k if re.fullmatch(r"[A-Za-z0-9_.-]{1,48}",k) else "[非标准参数名]" for k in sorted(unknown)]
+   raise Invalid("暂不支持的扩展参数："+", ".join(safe))
  host=x.hostname; port=x.port
  check(host and port and 1<=port<=65535 and not any(c in host for c in "/\\\x00"),"服务器地址或端口无效")
  check(x.path in ("","/"),"不支持此链接路径")
@@ -1073,11 +1078,21 @@ def parse(raw,tag):
   if g("alpn"): t["alpn"]=g("alpn").split(",")
   return t
  if scheme=="vless":
-  only("encryption security type flow sni peer fp pbk sid spx headerType alpn insecure allowInsecure")
+  only("encryption security type flow sni peer fp pbk sid spx headerType alpn insecure allowInsecure host path")
   check(x.password is None,"VLESS 用户信息无效")
   o["uuid"]=str(uuid.UUID(user))
   check(g("encryption","none")=="none","不支持 VLESS 加密扩展")
-  check(g("type","tcp") in ("tcp","raw") and g("headerType","none")=="none","仅支持 TCP/RAW VLESS")
+  transport=g("type","tcp") or "tcp"
+  check(transport in ("tcp","raw","ws","grpc"),"不支持的 VLESS 传输类型")
+  check(g("headerType","none") in ("","none"),"不支持 HTTP 伪装")
+  if transport=="ws":
+   check(g("flow")=="","WebSocket 不支持 Vision Flow")
+   o["transport"]={"type":"ws","path":g("path") or "/"}
+   if g("host"): o["transport"]["headers"]={"Host":g("host")}
+  elif transport=="grpc":
+   raise Invalid("gRPC 暂未支持，请使用原生 JSON 或其他传输方式")
+  else:
+   check(not g("host") and g("path") in ("","/"),"TCP 链接包含非空 Host/Path")
   check(g("flow") in ("","xtls-rprx-vision"),"不支持的 Flow")
   if g("flow"): o["flow"]=g("flow")
   sec=g("security","none")
@@ -1085,6 +1100,7 @@ def parse(raw,tag):
   t=tls()
   check(not t.get("insecure"),"VLESS 不允许关闭证书验证")
   if sec=="reality":
+   check(transport in ("tcp","raw"),"REALITY 仅支持 TCP/RAW 导入")
    pbk=g("pbk"); sid=g("sid")
    check(bool(re.fullmatch(r"[A-Za-z0-9_-]{43}",pbk)) and len(b64(pbk))==32,"REALITY 公钥无效")
    check(bool(re.fullmatch(r"(?:[0-9A-Fa-f]{2}){0,8}",sid)),"REALITY Short ID 无效")
@@ -1096,9 +1112,13 @@ def parse(raw,tag):
    if g("fp"): t["utls"]={"enabled":True,"fingerprint":g("fp")}
   o["tls"]=t
  elif scheme in ("anytls","hy2","hysteria2"):
-  only("sni peer insecure allowInsecure pinSHA256 certificate_public_key_sha256 alpn obfs obfs-password")
+  only("sni peer insecure allowInsecure pinSHA256 certificate_public_key_sha256 alpn obfs obfs-password fp type")
   check(pw,"缺少节点密码")
+  check(g("type") in ("","tcp" if scheme=="anytls" else "udp"),"不支持此协议传输类型")
   o.update(password=pw,tls=tls())
+  if g("fp"):
+   check(scheme=="anytls","Hysteria2 不支持 uTLS 指纹")
+   o["tls"]["utls"]={"enabled":True,"fingerprint":g("fp")}
   if scheme=="anytls":
    check(not g("obfs") and not g("obfs-password"),"AnyTLS 不支持此混淆")
   elif g("obfs"):
@@ -1125,10 +1145,11 @@ except Exception:
 ' "$1"
 }
 proxy_import() (
- local w link t exp pin
+ w=""
+ local link t exp pin choice
  [[ -s $C ]] || { err '请先初始化'; exit 1; }
  need python3 jq curl sing-box || exit 1
- w=$(mktemp -d) || exit 1; trap 'rm -rf "$w"' EXIT
+ w=$(mktemp -d) || exit 1; trap '[[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
  t=$(ask '新出站唯一标签' relay-import) || exit 1
  [[ $t =~ ^[A-Za-z0-9_.-]+$ && $t != direct && $t != reject ]] || { err '标签无效'; exit 1; }
  jq -e --arg t "$t" 'any(.outbounds[];.tag==$t)' "$C" >/dev/null && { err '标签重复'; exit 1; }
@@ -1148,11 +1169,19 @@ proxy_import() (
  fi
  msg OK '链接解析成功（隐藏认证信息）'
  jq 'del(.password,.uuid,.obfs.password,.psk,.userkey)' "$w/o" || exit 1
+ proxy_resolver "$w/o" "$w/resolved" || exit 1
+ jq --slurpfile o "$w/resolved" '.outbounds += $o' "$C" > "$w/full" || exit 1
+ check "$w/full" || { err '完整配置校验失败，未修改正式配置'; exit 1; }
+ msg OK '完整配置校验通过'
  exp=$(ask '预期出口 IP（回车仅验证连通性）' '') || exit 1
- probe "$w/o" "$exp" || exit 1
- confirm '测试通过，添加出站配置?' || exit 0
+ if ! probe "$w/resolved" "$exp"; then
+  echo '测试失败，可保留为未验证备用节点，不切换默认出口或分流规则。'
+  read -rp '仍要保存请输入 SAVE：' choice || exit 1
+  [[ $choice == SAVE ]] || exit 0
+ fi
+ confirm '添加出站配置（将重启 sing-box）?' || exit 0
  jq -e --arg t "$t" 'any(.outbounds[];.tag==$t)' "$C" >/dev/null && { err '标签已存在'; exit 1; }
- edit --slurpfile o "$w/o" '.outbounds += $o'
+ edit --slurpfile o "$w/resolved" '.outbounds += $o'
 )
 # Export native JSON without losing protocol-specific settings. Never overwrite a file.
 # Build a candidate URI; verify it with the importer before exporting.
