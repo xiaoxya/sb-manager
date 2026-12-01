@@ -2,7 +2,7 @@
 
 面向 Debian / Ubuntu 的 sing-box 部署、节点管理、智能分流及维护工具。支持单 VPS、双 VPS 和多落地出站架构，不限制服务器所在地区。
 
-**当前版本：v2.4.23** · 目标核心版本：sing-box 1.14.x · Bash / systemd
+**当前版本：v2.4.24** · 目标核心版本：sing-box 1.14.x · Bash / systemd
 
 ## 功能
 
@@ -43,7 +43,7 @@ sb
 
 核心使用 https://sing-box.app/install.sh 官方安装程序，未锁定版本。升级核心前请检查兼容性。
 
-在「01 核心管理」中选择「03 对比远程核心版本」，或运行 `sb core-version-check`，即可对比本机核心和 SagerNet/sing-box 的 GitHub 最新稳定版。该功能只查询版本，并提供上游发布页面。
+进入「01 核心管理」即可看到本地核心版本和 SagerNet/sing-box 的 GitHub 最新稳定版。选择「02 更新核心」执行安装或更新。命令 `sb core-version-check` 可查看比较结果和上游发布页面。
 
 已有服务器仅需执行管理器安装命令即可升级脚本；不要重新初始化现有节点。替换旧管理器时会询问是否备份。
 

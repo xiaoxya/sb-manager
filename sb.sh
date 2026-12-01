@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.23
+VERSION=2.4.24
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -571,35 +571,48 @@ argo_menu(){
  done
 }
 
-core_version_check(){
- local current='' local_state='未安装' info tag remote normalized base ordered
- local number='(0|[1-9][0-9]*)' identifier='[0-9A-Za-z-]+'
- local version="${number}[.]${number}[.]${number}"
+CORE_VERSION_PATTERN='(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)'
+core_local_version(){
+ local info identifier='[0-9A-Za-z-]+'
  local suffix="$identifier([.]$identifier)*"
- local installed_pattern="^sing-box version (v?$version(-$suffix)?([+]$suffix)?)$"
- if command -v sing-box >/dev/null; then
-  local_state='无法读取'
-  if info=$(sing-box version 2>/dev/null) && [[ ${info%%$'\n'*} =~ $installed_pattern ]]; then
-   current=${BASH_REMATCH[1]#v}
-  fi
+ local installed_pattern="^sing-box version (v?$CORE_VERSION_PATTERN(-$suffix)?([+]$suffix)?)$"
+ if ! command -v sing-box >/dev/null; then
+  printf '未安装\n'
+  return 2
  fi
- printf '本机核心版本：%s\n' "${current:-$local_state}"
+ if info=$(sing-box version 2>/dev/null) && [[ ${info%%$'\n'*} =~ $installed_pattern ]]; then
+  printf '%s\n' "${BASH_REMATCH[1]#v}"
+ else
+  printf '无法读取\n'
+  return 1
+ fi
+}
 
+core_latest_tag(){
+ local tag
  need curl jq || return 1
  if ! tag=$(curl -fsSL --connect-timeout 5 --max-time 12 \
    -H 'Accept: application/vnd.github+json' \
    https://api.github.com/repos/SagerNet/sing-box/releases/latest |
    jq -er 'select(.draft == false and .prerelease == false) | .tag_name | strings') ||
-    [[ ! $tag =~ ^v?$version$ ]]; then
+    [[ ! $tag =~ ^v?$CORE_VERSION_PATTERN$ ]]; then
   err '无法获取远程稳定版，请检查 GitHub 连接后重试'
   return 1
  fi
+ printf '%s\n' "$tag"
+}
+
+core_version_check(){
+ local current local_status=0 tag remote normalized base ordered
+ current=$(core_local_version) || local_status=$?
+ printf '本机核心版本：%s\n' "$current"
+ tag=$(core_latest_tag) || return 1
  remote=${tag#v}
  printf '远程稳定版本：%s\n' "$remote"
  printf '发布页面：https://github.com/SagerNet/sing-box/releases/tag/%s\n' "$tag"
 
- if [[ -z $current ]]; then
-  [[ $local_state == '未安装' ]] && return 0
+ if ((local_status!=0)); then
+  ((local_status==2)) && return 0
   err '无法识别本机核心版本，比较未完成'
   return 1
  fi
@@ -624,6 +637,27 @@ install_core(){
  apt-get update && apt-get install -y --no-install-recommends ca-certificates curl jq openssl iproute2 netcat-openbsd python3 procps || return 1
  local f; f=$(mktemp); curl -fsSL https://sing-box.app/install.sh -o "$f" && bash "$f"; local rc=$?; rm -f "$f"; ((rc==0)) || return "$rc"
  sing-box version; systemctl enable sing-box
+}
+core_menu(){
+ local n installed remote=''
+ while true; do
+  ui_menu_title '核心管理'
+  installed=$(core_local_version) || :
+  printf '本地核心版本：%s\n' "$installed"
+  if [[ -z $remote ]]; then
+   remote=$(core_latest_tag 2>/dev/null) || remote='查询失败'
+   remote=${remote#v}
+  fi
+  printf '远程稳定版本：%s\n\n' "$remote"
+  columns '02 更新核心' '00 返回'
+  read -rp "$(ui_prompt '请选择操作：')" n || return 0
+  case $n in
+   2|02) install_core || :;;
+   0|00) return 0;;
+   *) err '无效选项' || :;;
+  esac
+  ui_pause || return 0
+ done
 }
 backup(){ mkdir -p "$B"; local f; f=$(mktemp -d "$B/$(date +%Y%m%d-%H%M%S).XXXXXX") || return 1; cp -a /etc/sing-box "$f/" || return 1; if [[ -f $POLICY ]]; then cp -a "$POLICY" "$f/sb-policy.json" || return 1; fi; printf '%s\n' "$f"; }
 check(){ sing-box check -c "$1"; }
@@ -3870,7 +3904,7 @@ logs_menu(){
 }
 main_choice(){
  case $1 in
-  01|1) group_menu '核心管理' '01 查看核心版本' '02 安装/更新核心|03 对比远程核心版本' core-version update core-version-check;;
+  01|1) core_menu;;
   02|2) service_menu;;
   03|3) proxy_menu;;
   04|4) route_manage;;

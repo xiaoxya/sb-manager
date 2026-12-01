@@ -22,6 +22,7 @@ sing-box(){
 }
 curl(){
  [[ ${!#} == https://api.github.com/repos/SagerNet/sing-box/releases/latest ]] || return 1
+ if [[ -n ${SB_TEST_QUERY_LOG:-} ]]; then printf 'query\n' >> "$SB_TEST_QUERY_LOG"; fi
  [[ $SB_TEST_RELEASE != offline ]] || return 22
  printf '%s\n' "$SB_TEST_RELEASE"
 }
@@ -52,7 +53,22 @@ for invalid_release in offline '{"draft":false,"prerelease":true,"tag_name":"v1.
  grep -Fq '无法获取远程稳定版' "$w/error"
 done
 
-main_choice 01 > "$w/menu" <<< $'03\n\n00'
-grep -Fq '03 对比远程核心版本' "$w/menu"
-grep -Fxq '比较结果：远程稳定版更新' "$w/menu"
-echo '[PASS] core version menu and CLI, numeric ordering, prereleases and unavailable versions'
+install_core(){
+ printf 'update\n' >> "$w/updates"
+ SB_TEST_LOCAL='1.14.10'
+}
+SB_TEST_QUERY_LOG=$w/queries main_choice 01 > "$w/menu" 2> "$w/menu-error" <<< $'01\n\n03\n\n02\n\n00'
+grep -Fxq '本地核心版本：1.14.9' "$w/menu"
+grep -Fxq '本地核心版本：1.14.10' "$w/menu"
+grep -Fxq '远程稳定版本：1.14.10' "$w/menu"
+grep -Fq '02 更新核心' "$w/menu"
+grep -Fq '00 返回' "$w/menu"
+[[ $(cat "$w/queries") == query && $(cat "$w/updates") == update ]]
+if grep -Eq '01 查看核心版本|03 对比远程核心版本|比较结果：|发布页面：' "$w/menu"; then exit 1; fi
+
+SB_TEST_LOCAL=absent SB_TEST_RELEASE=offline main_choice 01 > "$w/offline" <<< '00'
+grep -Fxq '本地核心版本：未安装' "$w/offline"
+grep -Fxq '远程稳定版本：查询失败' "$w/offline"
+grep -Fq '02 更新核心' "$w/offline"
+[[ $(cat "$w/updates") == update ]]
+echo '[PASS] core version menu shows both versions with one update action; CLI comparison and failure handling'
