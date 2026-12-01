@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.11
+VERSION=2.4.12
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -10,7 +10,9 @@ META=/etc/sing-box/sb-host
 BASE=https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite
 
 # Color is presentation only; prompts must not contaminate captured values.
-ui_color(){ [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; }
+ui_color(){ [[ -t ${1:-1} && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; }
+paint_stderr(){ local c=$1; shift; if ui_color 2; then printf '\033[%sm%s\033[0m' "$c" "$*" >&2; else printf '%s' "$*" >&2; fi; }
+ui_stage(){ printf '\n' >&2; paint_stderr '1;36' "◆ $*"; printf '\n' >&2; }
 paint(){ local c=$1; shift; if ui_color; then printf '\033[%sm%s\033[0m' "$c" "$*"; else printf '%s' "$*"; fi; }
 ui_width(){
  local w
@@ -56,9 +58,31 @@ ui_title(){
  ui_separator
 }
 ui_prompt(){ if [[ -t 2 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then printf '\033[1;36m%s\033[0m' "$1"; else printf '%s' "$1"; fi; }
-msg(){ printf '\n[%s] %s\n' "$1" "$2"; }
+msg(){ local c=36; case $1 in OK|PASS) c=32;; ERROR|FAIL) c=31;; WARN|WARNING) c=33;; esac; printf '\n'; paint "$c" "[$1]"; printf ' %s\n' "$2"; }
 err(){ msg ERROR "$*" >&2; return 1; }
-ask(){ local a; read -rp "$1 [$2]: " a || return 1; printf '%s' "${a:-$2}"; }
+ask(){
+ local a
+ if [[ -t 0 ]]; then
+  paint_stderr '1;36' "$1"
+  printf ' [' >&2; paint_stderr '34' "$2"; printf ']: ' >&2
+ fi
+ IFS= read -r a || return 1
+ printf '%s' "${a:-$2}"
+}
+ask_ws_path(){
+ local p
+ while true; do
+  p=$(ask 'WebSocket Path' "${1:-/ws}") || return 1
+  if [[ $p != *[[:space:][:cntrl:]]* && $p != *'?'* && $p != *'#'* && $p != *://* ]]; then
+   if [[ $p != /* ]]; then
+    p="/$p"
+    paint_stderr '33' "[INFO] 自动补全路径：$p"; printf '\n' >&2
+   fi
+   printf '%s' "$p"; return 0
+  fi
+  err 'WS Path 无效：请输入路径，例如 /ws，不含空白、查询参数或完整 URL' || :
+ done
+}
 # Numbered choices: display on stderr so command substitutions return only the value.
 # Input rows are TSV: value first, followed by optional display metadata.
 choose_existing(){
@@ -71,20 +95,23 @@ choose_existing(){
   [[ -n $val ]] || continue
   vals+=("$val")
   ((i+=1))
+  local number
+  printf -v number '%02d' "$i"
+  paint_stderr '1;32' "$number"; printf '  ' >&2
   if [[ $layout == inbound ]]; then
    IFS=$'\t' read -r tag type p <<< "$line"
    if (( $(ui_width) >= 48 )) && [[ ${#tag} -le 24 && ${#type} -le 14 ]]; then
-    printf '%02d  %-24s %-14s %s\n' "$i" "$tag" "$type" "$p" >&2
+    printf '%-24s %-14s %s\n' "$tag" "$type" "$p" >&2
    else
-    printf '%02d  %s\n    %s / %s\n' "$i" "$tag" "$type" "$p" >&2
+    printf '%s\n    %s / %s\n' "$tag" "$type" "$p" >&2
    fi
   else
-   printf '%02d  %s\n' "$i" "$line" >&2
+   printf '%s\n' "$line" >&2
   fi
   [[ $val != "$default" ]] || default_index=$i
  done <<< "$rows"
  ((i>0)) || { err '没有可选项目'; return 1; }
- printf '00  返回 / 取消\n' >&2
+ paint_stderr '1;31' '00'; printf '  返回 / 取消\n' >&2
  while true; do
   input=$(ask "$prompt（编号或名称）" "$default_index") || return 1
   [[ $input != 0 && $input != 00 ]] || return 1
@@ -119,7 +146,7 @@ select_backup(){
  choose_existing '备份目录' '' "$rows"
 }
 secret(){ local a; read -rsp "$1: " a || { echo >&2; return 1; }; echo >&2; printf '%s' "$a"; }
-confirm(){ local a; read -rp "$1 [y/N]: " a; [[ $a == y || $a == Y ]]; }
+confirm(){ local a; read -rp "$(ui_prompt "$1 [y/N]: ")" a || return 1; [[ $a == y || $a == Y ]]; }
 need(){ local x; for x in "$@"; do command -v "$x" >/dev/null || { err "缺少 $x，请先安装依赖"; return 1; }; done; }
 port(){ [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1>=1 && 10#$1<=65535)); }
 virt(){ systemd-detect-virt 2>/dev/null || :; }
@@ -618,7 +645,7 @@ make_vless(){
   [[ -z $pin_key || $pin_key =~ ^[A-Za-z0-9+/]{43}=$ ]] || return 1
   ws_path=''; ws_host=''
   if [[ $transport == ws ]]; then
-   ws_path=$(ask 'WebSocket Path' "$(jq -r '.transport.path//"/ws"' <<< "$prior")") || return 1
+   ws_path=$(ask_ws_path "$(jq -r '.transport.path//"/ws"' <<< "$prior")") || return 1
    ws_host=$(ask 'WebSocket Host（可选）' "$(jq -r '.transport.headers.Host//""' <<< "$prior")") || return 1
    [[ $ws_path == /* ]] || return 1
   fi
@@ -2347,6 +2374,7 @@ inbound_add() (
  cp "$C" "$w/base" || exit 1
  if [[ $business == business ]]; then
   ui_menu_title '创建免流节点'
+  ui_stage '[01/06] 接入协议'
   echo '业务域名用于实际目的地址匹配，不改变 TLS Host/SNI，不代表运营商免计费。'
   type=$(choose_existing '接入协议' vless-ws $'vless-ws\tVLESS WebSocket + TLS（默认）\ntrojan\tTrojan TLS\nanytls\tAnyTLS\nvless-tls\tVLESS TCP + TLS') || exit 0
  else
@@ -2373,6 +2401,7 @@ inbound_add() (
  jq -e --arg t "$tag" 'any(.inbounds[]?;.tag==$t)' "$w/base" >/dev/null && { err '标签重复'; exit 1; }
  if [[ $business == business ]]; then
   [[ $tag == sb-biz-* ]] || { err '免流节点标签必须以 sb-biz- 开头'; exit 1; }
+  ui_stage '[02/06] 业务域名及出站'
   biz_domains=$(business_domains_choose) || exit 0
   biz_target=$(business_target) || exit 0
   printf '\n已选择业务目的域名（仅用于路由匹配）：\n'
@@ -2380,6 +2409,7 @@ inbound_add() (
   printf '业务出站：%s\n' "$biz_target"
   echo '下一步设置监听和 TLS 证书；证书域名不会替换上述业务域名。'
  elif [[ $tag == sb-biz-* ]]; then err 'sb-biz- 为业务节点保留前缀'; exit 1; fi
+ [[ $business != business ]] || ui_stage '[03/06] 监听配置'
  while true; do
   mode=$(choose_existing '监听端口' default "$(printf 'default\t默认端口 %s\nrandom\t随机可用端口\ncustom\t自定义端口' "$default")") || exit 0
   case $mode in
@@ -2406,6 +2436,7 @@ inbound_add() (
  hysteria2|anytls|vless-ws|vless-tls|trojan|tuic)
   pw=''
   if [[ $type != vless-ws && $type != vless-tls ]]; then pw=$(inbound_password) || exit 0; fi
+  [[ $business != business ]] || ui_stage '[04/06] TLS 证书配置'
   rows=$'self\t独立自签证书\nexisting\t复用已有入站证书\nacme\t复制已有 ACME 证书（独立副本）\nexternal\t复制外部证书文件'
   choice=self
   if jq -e 'any(.inbounds[]?;.tls.certificate_path and .tls.key_path)' "$w/base" >/dev/null; then choice=existing; fi
@@ -2455,8 +2486,8 @@ inbound_add() (
    vless-ws|vless-tls)
     uuid=$(sing-box generate uuid) || exit 1; flow=''
     if [[ $type == vless-ws ]]; then
-     ws_path=$(ask 'WebSocket Path' '/ws') || exit 1
-     [[ $ws_path == /* && $ws_path != *[[:space:]]* ]] || { err 'WS Path 无效'; exit 1; }
+     [[ $business != business ]] || ui_stage '[05/06] WebSocket 配置'
+     ws_path=$(ask_ws_path '/ws') || exit 1
      jq --arg id "$uuid" --arg path "$ws_path" '.type="vless"|.users=[{name:"client",uuid:$id}]|.transport={type:"ws",path:$path}' "$w/raw" > "$w/node" || exit 1
     else
      flow=$(choose_existing 'VLESS Flow' none $'none\nxtls-rprx-vision') || exit 0
@@ -2508,7 +2539,7 @@ inbound_add() (
   business_guard "$w/business" || { err '现有分流拒绝规则或业务专属规则的顺序不兼容，未部署'; exit 1; }
   mv "$w/business" "$w/new" || exit 1
  fi
- ui_menu_title '新入站配置确认'
+ if [[ $business == business ]]; then ui_stage '[06/06] 配置确认'; else ui_menu_title '新入站配置确认'; fi
  printf '协议：%s\n标签：%s\n监听：%s / %s / %s\n证书来源：%s\n' "$type" "$tag" "$listen" "$p" "$transport" "$certsource"
  if [[ $business == business ]]; then
   printf '业务目的域名：%s\n' "$(jq -r '[(.domain // [])[], (.domain_suffix // [])[]] | join(", ")' <<< "$biz_domains")"
@@ -2517,6 +2548,7 @@ inbound_add() (
   echo '仅匹配真实业务目的域名；未匹配域名拒绝。业务专用规则优先于普通分流规则。'
  else echo '路由：继承现有全局策略'; fi
  [[ -z $sni ]] || printf 'TLS SNI：%s\n' "$sni"
+ [[ $type != vless-ws ]] || printf 'WebSocket Path：%s\n' "$ws_path"
  [[ $certsource != acme ]] || echo '注意：独立 ACME 副本需要手动绑定续期（TLS 证书菜单 15）。'
  check "$w/new" || { err '核心不支持该参数或完整配置校验失败'; exit 1; }
  msg OK '完整配置校验通过'

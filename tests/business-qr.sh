@@ -81,3 +81,10 @@ assert q["sni"]==["proxy.example.net"] and q["security"]==["tls"]
 assert "maps.google.com" not in uri.query
 PY
 echo '[PASS] WS defaults and separate TLS/domain settings'
+[[ $(printf '\n' | ask_ws_path /ws) == /ws ]]
+[[ $(printf 'ws\n' | ask_ws_path /ws) == /ws ]]
+[[ $(printf '/custom\n' | ask_ws_path /ws) == /custom ]]
+[[ $(printf 'bad path\nhttps://example.com/ws\n/fixed\n' | ask_ws_path /ws) == /fixed ]]
+if ask_ws_path /ws </dev/null; then echo '[FAIL] EOF accepted'; exit 1; fi
+[[ $(printf '\n' | choose_existing '协议' vless-ws $'vless-ws\tVLESS WS\nanytls\tAnyTLS') == vless-ws ]]
+echo '[PASS] WS input normalization, retry, EOF and clean menu selection'
