@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.14
+VERSION=2.4.15
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -1115,21 +1115,22 @@ node_detail_menu(){
   ui_separator
   columns '01 完整分享链接|02 紧凑二维码|03 链接与二维码' '04 放大二维码|05 显示完整认证信息|06 导出二维码 PNG'
   if [[ $tag == sb-biz-* ]]; then
-   columns '07 业务健康检测|08 修改域名及出站|09 域名管理' '10 实时连接日志|11 连接日志统计|12 TLS 证书管理'
+   columns '07 业务健康检测|08 修改域名及出站|09 域名管理' '10 实时连接日志|11 连接日志统计|12 TLS 证书管理|13 真实代理 HTTPS 检测'
   fi
   columns '00 返回' ''
   read -rp "$(ui_prompt '请选择操作：')" n || return
   case $n in
    0|00) return;;
-   7|07|8|08|9|09|10|11|12)
+   7|07|8|08|9|09|10|11|12|13)
     if [[ $tag != sb-biz-* ]]; then err '仅业务节点可使用此选项'; else
      case $n in
       7|07) business_health "$tag";;
       8|08) business_domain_edit "$tag";;
       9|09) business_domain_menu "$tag"; continue;;
-      10) monitor_tag "$tag";;
+      10) business_monitor "$tag";;
       11) business_log_stats "$tag";;
       12) acme_menu; continue;;
+      13) business_proxy_health "$tag";;
      esac
     fi;;
    1|01|2|02|3|03|4|04|5|05|6|06)
@@ -2809,6 +2810,83 @@ business_domain_menu(){
   ui_pause || return
  done
 }
+# Read-only domain selection and match classification for diagnostics.
+business_test_domains(){
+ jq -er --arg t "$1" '[.route.rules[]?|select(.inbound==[$t] and .action=="route")|(.domain//[])[],(.domain_suffix//[])[]]|unique|select(length>0)|.[]' "$C"
+}
+business_domain_matches(){
+ jq -e --arg t "$1" --arg d "$2" '
+ ($d|ascii_downcase|rtrimstr(".")) as $h |
+ any(.route.rules[]?; .inbound==[$t] and .action=="route" and
+ (any(.domain[]?; ascii_downcase==$h) or
+ any(.domain_suffix[]?; ascii_downcase as $s | $h==$s or ($h|endswith("."+$s)))))
+ ' "$C" >/dev/null
+}
+business_correlate(){
+ python3 -u -c 'import sys,re,collections
+tag=sys.argv[1]; selected=collections.OrderedDict()
+pat=re.compile(r"inbound/[^\[]+\["+re.escape(tag)+r"\]")
+for raw in sys.stdin:
+ line=re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]","",raw)
+ m=re.search(r"\[(\d+)\s+\d+(?:\.\d+)?(?:ns|µs|us|ms|s)\]",line)
+ if pat.search(line):
+  if m:
+   selected[m[1]]=None; selected.move_to_end(m[1])
+   if len(selected)>2048: selected.popitem(last=False)
+  print(line,end="",flush=True)
+ elif m and m[1] in selected:
+  print(line,end="",flush=True)' "$1"
+}
+business_monitor() (
+ trap 'exit 0' INT
+ echo '按 Ctrl+C 返回；关联同一请求 ID 的入站、路由和出站日志（仅限已观察到的请求）'
+ journalctl -u sing-box.service -n 0 -f -o cat | business_correlate "$1"
+)
+business_proxy_health() (
+ local tag=$1 w='' pid='' p host domains domain result code tc tt rc
+ umask 077
+ trap 'if [[ -n ${pid:-} ]]; then kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :; fi; [[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
+ trap 'exit 130' INT; trap 'exit 143' TERM
+ need jq python3 curl ss sing-box || exit 1
+ domains=$(business_test_domains "$tag") || { err '未找到业务测试域名'; exit 1; }
+ domain=$(choose_existing '允许域名 HTTPS 测试' "$(head -n1 <<< "$domains")" "$domains") || exit 0
+ business_domain_matches "$tag" "$domain" || exit 1
+ [[ $domain =~ ^[A-Za-z0-9.-]+$ ]] || { err '测试域名格式无效'; exit 1; }
+ w=$(mktemp -d) || exit 1
+ node_links "$tag" > "$w/links" || exit 1
+ [[ -s $w/links ]] || { err '没有可用分享链接'; exit 1; }
+ head -n1 "$w/links" | parse_share_link biz-test > "$w/out" || exit 1
+ jq -e '.tls.enabled==true and (.tls.insecure//false)==false' "$w/out" >/dev/null || { err '测试要求 TLS 验证开启'; exit 1; }
+ host=$(jq -er --arg t "$tag" '.inbounds[]|select(.tag==$t)|.listen' "$C") || exit 1
+ case $host in 0.0.0.0) host=127.0.0.1;; ::) host=::1;; esac
+ for p in 10889 10890 10891 10892 10893; do
+  [[ -z $(ss -H -lnt "sport = :$p") ]] && break
+ done
+ [[ -z $(ss -H -lnt "sport = :$p") ]] || { err '没有空闲测试端口'; exit 1; }
+ jq -n --slurpfile o "$w/out" --arg h "$host" --argjson p "$p" '{log:{level:"error"},dns:{servers:[{type:"local",tag:"local-dns"}],final:"local-dns"},inbounds:[{type:"mixed",tag:"test-in",listen:"127.0.0.1",listen_port:$p}],outbounds:[($o[0]|.server=$h)],route:{default_domain_resolver:"local-dns",final:"biz-test"}}' > "$w/config.json" || exit 1
+ check "$w/config.json" >/dev/null 2>&1 || { err '临时客户端配置检查失败'; exit 1; }
+ sing-box run -D "$w" -c "$w/config.json" > "$w/log" 2>&1 & pid=$!
+ sleep 2
+ kill -0 "$pid" 2>/dev/null || { err '临时客户端启动失败'; exit 1; }
+ msg INFO "本机代理测试：$domain（不证明公网可达或计费）"
+ if result=$(curl --noproxy '' --proxy "socks5h://127.0.0.1:$p" --connect-timeout 8 --max-time 20 -sS -o /dev/null -w '%{http_code} %{time_connect} %{time_total}' "https://$domain/" 2>/dev/null); then
+  read -r code tc tt <<< "$result"
+  if [[ $code =~ ^[1-5][0-9][0-9]$ ]]; then
+   msg PASS "允许域名 HTTPS 响应 $code；本地 SOCKS 连接 ${tc}s，总耗时 ${tt}s"
+   echo '此结果证明该次代理请求成功，不代表整个应用可用。'
+  else err '未取得有效 HTTP 响应'; exit 1; fi
+ else err '允许域名代理请求失败；请使用关联日志检查 TLS、认证、路由或出站'; exit 1; fi
+ if business_domain_matches "$tag" example.com; then
+  msg INFO 'SKIP：example.com 已在允许范围内，不执行反向请求'
+ else
+  if result=$(curl --noproxy '' --proxy "socks5h://127.0.0.1:$p" --connect-timeout 5 --max-time 10 -sS -o /dev/null -w '%{http_code}' https://example.com/ 2>/dev/null); then
+   err "非允许域名收到 HTTP $result，请检查路由"; exit 1
+  else
+   msg INFO '非允许域名未取得响应（符合拒绝预期，单凭失败不能证明拒绝原因）'
+  fi
+ fi
+ echo '公网连通性与运营商计费：未验证'
+)
 business_health(){
  local t=$1 p addr sni
  manager_core_check || return 1
@@ -2840,7 +2918,7 @@ business_menu(){
   ui_menu_title '免流节点管理'
   business_list
   echo '业务预设不代表运营商免计费；仅用于实际目的域名分流。'
-  columns '◆ 节点配置|01 创建免流节点|02 查看现有节点|03 修改业务域名与出站|04 删除指定节点|05 导出节点信息' '◆ 检测与维护|06 业务域名管理|07 TLS 证书管理|08 节点配置及 DNS 检查|09 实时连接日志|10 连接日志统计'
+  columns '◆ 节点配置|01 创建免流节点|02 查看现有节点|03 修改业务域名与出站|04 删除指定节点|05 导出节点信息' '◆ 检测与维护|06 业务域名管理|07 TLS 证书管理|08 节点配置及 DNS 检查|09 实时连接日志|10 连接日志统计|11 真实代理 HTTPS 检测'
   ui_separator; columns '00 返回' ''; ui_separator
   read -rp "$(ui_prompt '请选择操作：')" n || return
   case $n in
@@ -2852,8 +2930,9 @@ business_menu(){
    6|06) business_domain_menu; continue;;
    7|07) acme_menu; continue;;
    8|08) t=$(business_select) && business_health "$t";;
-   9|09) t=$(business_select) && monitor_tag "$t";;
+   9|09) t=$(business_select) && business_monitor "$t";;
    10) t=$(business_select) && business_log_stats "$t";;
+   11) t=$(business_select) && business_proxy_health "$t";;
    0|00) return;;
    *) err '无效选项';;
   esac

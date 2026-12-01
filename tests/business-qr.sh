@@ -107,3 +107,10 @@ if grep -q "echo '00 返回'" "$(dirname "$0")/../sb.sh"; then echo '[FAIL] raw 
 TERM=dumb ui_prompt '请选择操作：' > "$tmp/ui-prompt"
 [[ $(cat "$tmp/ui-prompt") == '请选择操作：' ]]
 echo '[PASS] shared menu renderer and plain output'
+[[ $(business_test_domains sb-biz-ws) == maps.google.com ]]
+business_domain_matches sb-biz-ws maps.google.com
+if business_domain_matches sb-biz-ws www.google.com; then echo '[FAIL] exact domain matched incorrectly'; exit 1; fi
+printf '%s\n' '[123 0ms] inbound/vless[sb-biz-ws]: request' '[456 0ms] inbound/anytls[ordinary]: request' '[123 2ms] outbound/direct[direct]: connected' '[456 3ms] outbound/direct[direct]: unrelated' | business_correlate sb-biz-ws > "$tmp/correlated"
+grep -F '[123 2ms]' "$tmp/correlated"
+if grep -F '[456 ' "$tmp/correlated"; then echo '[FAIL] unrelated request leaked'; exit 1; fi
+echo '[PASS] domain selection and request log correlation'
