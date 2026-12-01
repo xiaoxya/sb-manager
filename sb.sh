@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.18
+VERSION=2.4.19
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -903,7 +903,7 @@ init_role() (
  apply "$w/final" || exit 1; rm -f "$POLICY"; printf '%s\n' "$host" > "$META"; systemctl enable sing-box; info
 )
 info(){
- local selected=${1:-} view=${2:-details} h; h=$(cat "$META" 2>/dev/null || echo '未设置公网地址'); if [[ $view == details ]]; then
+ local selected=${1:-} view=${2:-details} profile=${3:-default} h; h=$(cat "$META" 2>/dev/null || echo '未设置公网地址'); if [[ $view == details ]]; then
  echo "公网连接地址: $h"
  jq --arg t "$selected" '.inbounds[]|select($t=="" or .tag==$t)|{type,tag,listen,listen_port,users,password,method,version,psk,mode,obfs_mode,tls:(.tls|if . then {server_name,certificate_path,reality:(.reality|if . then {short_id,handshake} else null end)} else null end)}' "$C"
  fi
@@ -913,8 +913,16 @@ info(){
  while IFS= read -r k; do [[ -z $k ]] || { printf 'REALITY PublicKey: '; public_key "$k"; }; done < <(jq -r --arg t "$selected" '.inbounds[]|select($t=="" or .tag==$t)|.tls.reality.private_key//empty' "$C")
  fi
  if [[ $h != '未设置公网地址' ]]; then
- python3 - "$C" "$h" "$selected" "$view" <<'PYLINK'
-import json,sys,urllib.parse as u,base64,subprocess
+ python3 - "$C" "$h" "$selected" "$view" "$profile" <<'PYLINK'
+import json,sys,urllib.parse as u,base64,subprocess,hashlib
+profile=sys.argv[5]
+def cert_pins(tls):
+ cert=tls.get('certificate_path')
+ if not cert: raise ValueError('missing certificate path')
+ leaf=subprocess.check_output(['openssl','x509','-in',cert,'-outform','DER'],stderr=subprocess.DEVNULL)
+ pem=subprocess.check_output(['openssl','x509','-in',cert,'-pubkey','-noout'],stderr=subprocess.DEVNULL)
+ der=subprocess.check_output(['openssl','pkey','-pubin','-outform','DER'],input=pem,stderr=subprocess.DEVNULL)
+ return hashlib.sha256(leaf).hexdigest(),base64.b64encode(hashlib.sha256(der).digest()).decode()
 c=json.load(open(sys.argv[1])); h=sys.argv[2]; h=f'[{h}]' if ':' in h and not h.startswith('[') else h
 for i in c['inbounds']:
  if sys.argv[3] and i.get('tag')!=sys.argv[3]: continue
@@ -926,6 +934,14 @@ for i in c['inbounds']:
   print('本地代理：'+i['tag']+' '+str(i['listen'])+':'+str(p)+'（不生成公网链接）',file=sys.stderr); continue
  if t in ('anytls','hysteria2'):
   q={'sni':s,'insecure':1}
+  if profile!='default':
+   if profile=='xray':
+    print('此协议不提供 Xray 专用链接：'+i['tag'],file=sys.stderr); continue
+   try:
+    _,spki=cert_pins(tls)
+    q={'sni':s,'insecure':0,'certificate_public_key_sha256':spki}
+   except (ValueError,OSError,subprocess.CalledProcessError):
+    print('无法读取证书指纹，跳过链接：'+i['tag'],file=sys.stderr); continue
   for user in i.get('users',[]):
    if user.get('name') in ('hk-relay','relay-client'): continue
    print(f"{t}://{u.quote(user['password'],safe='')}@{h}:{p}?{u.urlencode(q)}#{u.quote(i['tag'],safe='')}")
@@ -956,12 +972,18 @@ for i in c['inbounds']:
   q={'sni':s,'security':'tls'}
   try:
    cert=tls.get('certificate_path')
+   if profile=='xray' and t=='tuic':
+    print('TUIC 不提供 Xray 专用链接',file=sys.stderr); continue
    if cert:
-    pem=subprocess.check_output(['openssl','x509','-in',cert,'-pubkey','-noout'],stderr=subprocess.DEVNULL)
-    der=subprocess.check_output(['openssl','pkey','-pubin','-outform','der'],input=pem,stderr=subprocess.DEVNULL)
-    import hashlib
-    q['certificate_public_key_sha256']=base64.b64encode(hashlib.sha256(der).digest()).decode()
-  except (OSError,subprocess.CalledProcessError):
+    leaf,spki=cert_pins(tls)
+    if profile=='xray':
+     q['pcs']=leaf
+     q['fp']='chrome'
+    else:
+     q['certificate_public_key_sha256']=spki
+   elif profile!='default':
+    raise ValueError('missing certificate path')
+  except (ValueError,OSError,subprocess.CalledProcessError):
    print('无法读取证书指纹，跳过链接：'+i['tag'],file=sys.stderr); continue
   if tls.get('alpn'): q['alpn']=','.join(tls['alpn'])
   for user in i.get('users',[]):
@@ -1047,15 +1069,15 @@ node_qr_need(){
 }
 node_links(){
  local tag=$1
- info "$tag" links
+ info "$tag" links "${2:-default}"
 }
 node_show_links() (
  w=''
- local tag=$1 mode=$2 link n=0 out=''
+ local tag=$1 mode=$2 profile=${3:-default} link n=0 out=''
  umask 077
  w=$(mktemp -d) || exit 1
  trap '[[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
- node_links "$tag" > "$w/links" || exit 1
+ node_links "$tag" "$profile" > "$w/links" || exit 1
  [[ -s $w/links ]] || { err '没有可导出的分享链接（本地监听或协议不支持）'; exit 1; }
  if [[ $mode == qr || $mode == both || $mode == png || $mode == large ]]; then node_qr_need || exit 1; fi
  if [[ $mode == png ]]; then
@@ -1078,6 +1100,15 @@ node_show_links() (
  ((n>0)) || { err '没有支持二维码的链接'; exit 1; }
  [[ $mode != png ]] || msg OK "二维码保存在 $out（包含认证信息，请勿公开）"
 )
+node_cert_fingerprints(){
+ local cert
+ cert=$(jq -er --arg t "$1" '.inbounds[]|select(.tag==$t)|.tls.certificate_path|select(type=="string" and length>0)' "$C") || { err '此节点无本地 TLS 证书文件'; return 1; }
+ openssl x509 -in "$cert" -noout -subject -issuer -dates || return 1
+ printf 'Xray 叶证书 SHA256 (pcs)：'
+ openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f'
+ printf 'sing-box SPKI SHA256 Base64：'; pin "$cert"; echo
+ echo '证书更换后请重新导出固定指纹链接；建议公网可信证书使用常规 CA 验证。'
+}
 node_detail_menu(){
  local tag=$1 n
  while true; do
@@ -1085,11 +1116,12 @@ node_detail_menu(){
   node_overview "$tag" || return 1
   ui_separator
   columns '01 完整分享链接|02 紧凑二维码|03 链接与二维码' '04 放大二维码|05 显示完整认证信息|06 导出二维码 PNG'
+  columns '07 v2rayN / Xray 链接与二维码' '08 sing-box 指纹链接与二维码|09 查看证书指纹'
   columns '00 返回' ''
   read -rp "$(ui_prompt '请选择操作：')" n || return
   case $n in
    0|00) return;;
-   1|01|2|02|3|03|4|04|5|05|6|06)
+   1|01|2|02|3|03|4|04|5|05|6|06|7|07|8|08)
     confirm '显示或导出完整认证信息，继续？' || continue
     case $n in
      1|01) node_show_links "$tag" links;;
@@ -1098,7 +1130,10 @@ node_detail_menu(){
      4|04) node_show_links "$tag" large;;
      5|05) info "$tag";;
      6|06) node_show_links "$tag" png;;
+     7|07) node_show_links "$tag" both xray;;
+     8|08) node_show_links "$tag" both singbox;;
     esac;;
+   9|09) node_cert_fingerprints "$tag";;
    *) err '无效选项';;
   esac
   ui_pause || return

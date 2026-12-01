@@ -50,3 +50,25 @@ assert p.wait()==0,p.stderr.read()
 assert data.replace(b"\r\n",b"\n")==uri.encode()+b"\n",repr(data)
 print("[PASS] long VLESS URI remains one logical line on TTY")
 PYTTY
+jq --arg c "$tmp/cert.pem" --arg k "$tmp/key.pem" '.inbounds += [{type:"vless",tag:"ws-test",listen:"0.0.0.0",listen_port:23457,users:[{uuid:"12345678-1234-4234-8234-123456789abc"}],tls:{enabled:true,server_name:"proxy.example.net",certificate_path:$c,key_path:$k},transport:{type:"ws",path:"/ws"}}]' "$C" > "$tmp/new"
+mv "$tmp/new" "$C"
+node_links ws-test xray > "$tmp/xray"
+node_links ws-test singbox > "$tmp/sing"
+python3 - "$tmp" <<'PYPIN'
+import pathlib,sys,subprocess,hashlib,base64,urllib.parse
+p=pathlib.Path(sys.argv[1])
+def q(n):
+ u=urllib.parse.urlsplit((p/n).read_text().strip())
+ assert u.fragment=="ws-test"
+ x=urllib.parse.parse_qs(u.query)
+ for k,v in {"security":"tls","type":"ws","sni":"proxy.example.net","host":"proxy.example.net","path":"/ws"}.items(): assert x[k]==[v],(k,x)
+ return x
+leaf=subprocess.check_output(["openssl","x509","-in",str(p/"cert.pem"),"-outform","DER"])
+pem=subprocess.check_output(["openssl","x509","-in",str(p/"cert.pem"),"-pubkey","-noout"])
+spki=subprocess.check_output(["openssl","pkey","-pubin","-outform","DER"],input=pem)
+x=q("xray"); y=q("sing")
+assert x["pcs"]==[hashlib.sha256(leaf).hexdigest()] and "certificate_public_key_sha256" not in x
+assert y["certificate_public_key_sha256"]==[base64.b64encode(hashlib.sha256(spki).digest()).decode()] and "pcs" not in y
+assert "insecure" not in x
+print("[PASS] Xray leaf pin and sing-box SPKI URI profiles")
+PYPIN

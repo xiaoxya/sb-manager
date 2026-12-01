@@ -2,7 +2,7 @@
 
 面向 Debian / Ubuntu 的 sing-box 部署、节点管理、智能分流及维护工具。支持单 VPS、双 VPS 和多落地出站架构，不限制服务器所在地区。
 
-**当前版本：v2.4.18** · 目标核心版本：sing-box 1.14.x · Bash / systemd
+**当前版本：v2.4.19** · 目标核心版本：sing-box 1.14.x · Bash / systemd
 
 ## 功能
 
@@ -513,3 +513,7 @@ UDP DNS 探测默认每目标3次，可用 `sb udp-test TAG 1–20` 指定次数
 ## v2.4.18 分享链接复制兼容性修复
 
 节点分享链接不再使用 fold 插入硬换行，始终输出一条完整的纯文本 URI，由终端自动视觉折行。二维码与链接使用同一原始 URI。修复长 VLESS 链接复制导入时可能丢失 TLS、传输类型、备注等参数的问题。既有服务端配置无需修改。新增真实伪终端回归测试；未直接运行 v2rayN 或 Shadowrocket。
+
+## v2.4.19 TLS 分享链接兼容性
+
+节点详情新增 07 v2rayN / Xray 链接与二维码（VLESS TLS、Trojan TLS 使用叶证书 DER SHA256 十六进制 pcs），08 sing-box 指纹链接与二维码（SPKI SHA256 Base64），09 查看证书双指纹。原通用链接保留。AnyTLS、Hysteria2、TUIC 不提供 Xray 专用链接；客户端 URI 支持情况需确认。固定叶证书在续期后需重新导出；推荐可信 CA 证书。未运行真实 v2rayN GUI。
