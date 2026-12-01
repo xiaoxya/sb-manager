@@ -2,7 +2,7 @@
 
 面向 Debian / Ubuntu 的 sing-box 部署、节点管理、智能分流及维护工具。支持单 VPS、双 VPS 和多落地出站架构，不限制服务器所在地区。
 
-**当前版本：v2.4.13** · 目标核心版本：sing-box 1.14.x · Bash / systemd
+**当前版本：v2.4.14** · 目标核心版本：sing-box 1.14.x · Bash / systemd
 
 ## 功能
 
@@ -557,3 +557,9 @@ UDP DNS 探测默认每目标3次，可用 `sb udp-test TAG 1–20` 指定次数
 ## v2.4.13 WebSocket Host 分享参数
 
 VLESS WS + TLS 入站分享链接及本机二维码补充 host 参数，取已配置的 TLS 接入域名，不使用业务目的域名冒充第三方接入地址。节点详情及部署确认显示 WebSocket Host 与 Path。已有 TLS WS 节点重新导出即可获得新链接，无需修改服务端配置。业务路由、证书及认证设置保持不变。独立 Host 编辑尚未提供。
+
+## v2.4.14 全局菜单配色审查
+
+统一剩余纯文本返回项、DNS 协议选择、兼容旧菜单及确认/敏感输入提示，复用 columns、ui_prompt、paint_stderr。无 Python 时 columns 仍支持基础编号与标题颜色。错误提示独立检测 stderr，NO_COLOR 与 TERM=dumb 禁止 UI ANSI（包括清屏）。JSON、URI、密码返回值、原始日志及诊断数据不强制着色。协议及路由配置不变。
+
+新增纯文本输出及菜单源码回归断言；真实终端颜色、外部命令及所有交互路径仍需实机验证。

@@ -99,3 +99,11 @@ node_overview sb-biz-ws > "$tmp/ws-overview"
 grep -F 'WebSocket Host : proxy.example.net' "$tmp/ws-overview"
 grep -F 'WebSocket Path : /ws' "$tmp/ws-overview"
 echo '[PASS] WS endpoint Host export and overview'
+# UI must not add ANSI to redirected machine-readable output.
+TERM=xterm NO_COLOR=1 columns '◆ 测试|01 操作|00 返回' '' > "$tmp/ui-plain"
+grep -F '01 操作' "$tmp/ui-plain"
+if grep -q $'\033' "$tmp/ui-plain"; then echo '[FAIL] ANSI in plain menu'; exit 1; fi
+if grep -q "echo '00 返回'" "$(dirname "$0")/../sb.sh"; then echo '[FAIL] raw return menu'; exit 1; fi
+TERM=dumb ui_prompt '请选择操作：' > "$tmp/ui-prompt"
+[[ $(cat "$tmp/ui-prompt") == '请选择操作：' ]]
+echo '[PASS] shared menu renderer and plain output'

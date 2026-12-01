@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.13
+VERSION=2.4.14
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -30,7 +30,7 @@ ui_separator(){
 }
 # Clear only interactive menu screens, never diagnostic output or redirected logs.
 ui_clear(){
- if [[ -t 1 && -t 0 && ${TERM:-dumb} != dumb ]]; then
+ if [[ -t 1 && -t 0 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then
   # Clear visible screen and move cursor home, retaining terminal scrollback.
   printf '\033[H\033[2J'
  fi
@@ -57,9 +57,9 @@ ui_title(){
  printf '\n'
  ui_separator
 }
-ui_prompt(){ if [[ -t 2 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then printf '\033[1;36m%s\033[0m' "$1"; else printf '%s' "$1"; fi; }
+ui_prompt(){ if ui_color 2; then printf '\033[1;36m%s\033[0m' "$1"; else printf '%s' "$1"; fi; }
 msg(){ local c=36; case $1 in OK|PASS) c=32;; ERROR|FAIL) c=31;; WARN|WARNING) c=33;; esac; printf '\n'; paint "$c" "[$1]"; printf ' %s\n' "$2"; }
-err(){ msg ERROR "$*" >&2; return 1; }
+err(){ printf '\n' >&2; paint_stderr '31' '[ERROR]'; printf ' %s\n' "$*" >&2; return 1; }
 ask(){
  local a
  if [[ -t 0 ]]; then
@@ -145,7 +145,7 @@ select_backup(){
  done
  choose_existing '备份目录' '' "$rows"
 }
-secret(){ local a; read -rsp "$1: " a || { echo >&2; return 1; }; echo >&2; printf '%s' "$a"; }
+secret(){ local a; read -rsp "$(ui_prompt "$1: ")" a || { echo >&2; return 1; }; echo >&2; printf '%s' "$a"; }
 confirm(){ local a; read -rp "$(ui_prompt "$1 [y/N]: ")" a || return 1; [[ $a == y || $a == Y ]]; }
 need(){ local x; for x in "$@"; do command -v "$x" >/dev/null || { err "缺少 $x，请先安装依赖"; return 1; }; done; }
 port(){ [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1>=1 && 10#$1<=65535)); }
@@ -348,7 +348,7 @@ argo_setup() (
  path=$(ask 'WebSocket 路径' "/$(openssl rand -hex 12)") || exit 1
  [[ $path =~ ^/[A-Za-z0-9_/-]+$ ]] || { err '路径无效'; exit 1; }
  printf '请在 Cloudflare Tunnel 控制台设置公开应用：%s → HTTP http://127.0.0.1:%s\n' "$host" "$p"
- read -rs -p '粘贴 Tunnel connector token（不回显）: ' token || exit 1; echo
+ read -rs -p "$(ui_prompt '粘贴 Tunnel connector token（不回显）: ')" token || exit 1; echo
  [[ $token =~ ^[A-Za-z0-9_+/=-]+$ ]] || { err '令牌格式无效'; exit 1; }
  uuid=$(sing-box generate uuid) || exit 1
  w=$(mktemp -d) || exit 1; trap 'rm -rf "$w"' EXIT
@@ -546,7 +546,7 @@ argo_stability_menu(){
  while true; do
  ui_menu_title 'Argo 稳定性诊断'
  columns '01 查看隧道日志统计|02 YouTube CDN 诊断|03 TCP 网络质量' '04 重复公网节点测试|05 双服务实时日志|06 切换 QUIC/HTTP2'
- echo '00 返回'
+ columns '00 返回' ''
  read -rp "$(ui_prompt '请选择操作：')" n || return
  case $n in
   1|01) argo_log_stats;; 2|02) argo_video_diagnose;; 3|03) argo_tcp_quality;; 4|04) argo_repeat_probe;; 5|05) argo_stability_monitor;; 6|06) argo_network_set protocol;; 0|00) return;; *) err '无效选项';;
@@ -859,7 +859,7 @@ init_role() (
   existing=1
   echo '警告：重新初始化将重新生成节点密码、UUID 和 REALITY 密钥，替换原有非 Argo 入站、出站及分流/DNS 配置。旧客户端可能失效。'
   echo '现有证书和 Argo 专用入站保留；如需仅添加或删除节点，请返回使用 05/06。'
-  read -rp '确认重新初始化请输入 REINIT：' answer || exit 1
+  read -rp "$(ui_prompt '确认重新初始化请输入 REINIT：')" answer || exit 1
   [[ $answer == REINIT ]] || { echo '已取消，未修改配置'; exit 0; }
   saved=$(backup) || { err '备份失败，拒绝重新初始化'; exit 1; }
   printf '原始配置及证书备份：%s\n' "$saved"
@@ -1377,7 +1377,7 @@ monitor(){
   if [[ -s $C ]]; then jq -r '"入站："+([.inbounds[]?|"\(.type)[\(.tag)]:\(.listen_port//"-")"]|join(" / "))' "$C" 2>/dev/null || :; fi
   columns '◆ 实时请求日志|01 全部代理日志|02 AnyTLS 流量|03 Hysteria2 流量|04 REALITY 流量|05 Argo 隧道流量|06 AI 流量|07 Crypto / Web3 流量|08 TikTok 流量' '◆ 连接与统计|09 最近1小时域名统计|10 最近24小时域名统计|11 自定义时间统计|12 AnyTLS TCP 连接|13 全部 TCP 连接|14 网卡实时速率|15 系统资源监控|16 安装辅助监控工具|17 按入站标签监控'
   ui_separator
-  echo '00 返回'
+  columns '00 返回' ''
   read -rp "$(ui_prompt '请选择操作：')" n || return
   case $n in
    1|01) monitor_live all;; 2|02) monitor_live anytls;; 3|03) monitor_live hysteria2;; 4|04) monitor_live reality;; 5|05) monitor_live argo;; 6|06) monitor_live ai;; 7|07) monitor_live crypto;; 8|08) monitor_live tiktok;;
@@ -1399,7 +1399,7 @@ clean(){ confirm '清理APT缓存、压缩旧日志至100MB（不删除内核）
 limit_logs(){ confirm '设置 journald 最大100MB（影响全系统）?' || return; mkdir -p /etc/systemd/journald.conf.d; printf '[Journal]\nSystemMaxUse=100M\nRuntimeMaxUse=50M\n' > /etc/systemd/journald.conf.d/90-sb.conf; systemctl restart systemd-journald; }
 # 保留旧版 taiwan-out 标签用于无损升级；新配置使用 relay-out。
 relay_tag(){ jq -er '[.outbounds[]? | select(.tag=="relay-out" or .tag=="taiwan-out")][0].tag' "$C"; }
-init_menu(){ local n; echo '1. 入口中转（智能分流）'; echo '2. 落地服务（独立节点及中转接收）'; echo '0. 返回'; read -rp "$(ui_prompt '请选择操作：')" n || return; case $n in 1) init_role entry;; 2) init_role landing;; 0) return 0;; *) err '无效选项';; esac; }
+init_menu(){ local n; ui_menu_title '初始化 sing-box 服务'; columns '01 入口中转（智能分流）|02 落地服务（独立节点及中转接收）|00 返回' ''; read -rp "$(ui_prompt '请选择操作：')" n || return; case $n in 1|01) init_role entry;; 2|02) init_role landing;; 0|00) return 0;; *) err '无效选项';; esac; }
 route_list(){ jq -r '"默认出站: \(.route.final // "未设置")", "--- 路由规则（索引从0开始，按顺序匹配） ---", ((.route.rules // [])|to_entries[]|"\(.key): \(.value|tojson)"), "--- 规则集 ---", ((.route.rule_set // [])[]|"\(.tag): \(.type) \(.url // .path // "")"), "--- 出站 ---", (.outbounds[]|"\(.tag) [\(.type)]")' "$C"; }
 route_index(){ [[ $1 =~ ^(0|[1-9][0-9]{0,6})$ ]] && (( $1 < $(jq '.route.rules // [] | length' "$C") )); }
 route_target(){
@@ -1419,28 +1419,32 @@ legacy_route_manage(){ local n i j r t url fmt interval; [[ -s $C ]] || { err '�
 8) t=$(route_target final) || { ui_pause || return; continue; }; [[ $t != reject ]] || { err '默认出站必须是已有标签'; { ui_pause || return; continue; }; }; confirm '修改默认出站（所有未匹配流量）?' && edit --arg t "$t" '.route.final=$t';;
 0) return 0;; *) err '无效选项';; esac; ui_pause || return; done; }
 
-legacy_menu(){ while true; do cat <<MENU
-==== sb 通用管理 v$VERSION ====
-1 安装/更新核心     02 初始化 sing-box 服务     3 启动
-4 停止             5 重启           6 状态
-7 日志             8 节点信息       9 修改端口
-10 修改中转        11 修复规则下载  12 中转测试
-13 日志级别        14 REALITY测试   15 REALITY公钥
-16 TLS目标         17 时间同步      18 系统诊断
-19 前台调试        20 修复权限      21 备份
-22 恢复JSON        23 磁盘检查      24 安全清理
-25 限制日志        26 BBR状态       27 开机启动
-28 分流规则管理      29 分流测试      30 实时监控
-31 域名统计        32 AnyTLS连接    33 网卡速率
-34 设置公网地址    0 退出
-MENU
- local n; read -rp "$(ui_prompt '请选择操作：')" n || return; case $n in 0) return;; *) dispatch "$n";; esac; read -rp '回车继续...' _ || return; done; }
+legacy_menu(){ while true; do
+ ui_menu_title "sb 通用管理 v$VERSION"
+ columns '01 安装/更新核心|02 初始化 sing-box 服务|03 启动|04 停止|05 重启|06 状态|07 日志|08 节点信息|09 修改端口|10 修改中转|11 修复规则下载|12 中转测试|13 日志级别|14 REALITY测试|15 REALITY公钥|16 TLS目标|17 时间同步' '18 系统诊断|19 前台调试|20 修复权限|21 备份|22 恢复JSON|23 磁盘检查|24 安全清理|25 限制日志|26 BBR状态|27 开机启动|28 分流规则管理|29 分流测试|30 实时监控|31 域名统计|32 AnyTLS连接|33 网卡速率|34 设置公网地址'
+ columns '00 退出' ''
+ local n; read -rp "$(ui_prompt '请选择操作：')" n || return
+ case $n in 0|00) return;; *) dispatch "$n";; esac
+ ui_pause || return
+ done; }
 legacy_dispatch(){ case ${1:-} in
 1|update) install_core;; 2|02|init) init_menu;; init-entry|init-hk) init_role entry;; init-landing|init-tw) init_role landing;; 28|rules) route_manage;; 3|start) systemctl start sing-box;; 4|stop) systemctl stop sing-box;; 5|restart) systemctl restart sing-box;; 6|status) systemctl status sing-box --no-pager -l;; 7|logs) journalctl -u sing-box -n 30 -f -o cat;; 8|info) info;; 9|port) change_port;; 10|change-relay) change_relay;; 11|fix-rules) fix_rules;; 12|relay) relay "${2:-}";; 13) local l; l=$(ask '日志级别' info); edit --arg l "$l" '.log.level=$l';; 14|test) reality_test;; 15) local k; k=$(jq -er '.inbounds[]|select(.tag=="vless-reality-in")|.tls.reality.private_key' "$C") && public_key "$k";; 16) tls_target;; 17) ntp;; 18|diagnose) diagnose;; 19) foreground;; 20|fix-perm) permissions;; 21|backup) backup;; 22|restore) restore;; 23|disk) disk;; 24|clean) clean;; 25) limit_logs;; 26) sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_available_congestion_control net.core.default_qdisc;; 27) local a; a=$(ask 'enable/disable' enable); case $a in enable|disable) systemctl "$a" sing-box;; esac;; 29|test-route) route_test;; 30|monitor) monitor "${2:-}";; 31) local period; period=$(ask '统计时间（1 hour/24 hours）' '1 hour'); journalctl -u sing-box --since "$period ago" -o cat --no-pager | sed -n 's/.*inbound connection to //p' | sort | uniq -c | sort -nr | head -50;; 32) local p; p=$(jq -r '.inbounds[]|select(.tag=="anytls-in")|.listen_port' "$C"); watch -n 1 "ss -tinp 'sport = :$p'";; 33) command -v nload >/dev/null || apt-get install -y nload; nload;; 34|public-address) set_public_address;; install-manager) if [[ $(readlink -f "$0") == /usr/local/bin/sb ]]; then return 0; fi; if [[ -e /usr/local/bin/sb ]]; then confirm "备份并替换旧 sb?" || return 0; cp -a /usr/local/bin/sb "/usr/local/bin/sb.bak.$(date +%s)" || return 1; fi; install -m 755 "$0" /usr/local/bin/sb;; '') menu;; *) err '未知命令';; esac; }
 # v2.2: use screen-cell width rather than byte width for Chinese menus.
 columns(){
  local width color=0; width=$(ui_width); ui_color && color=1
- if ! command -v python3 >/dev/null; then printf '%s\n' "$1" "$2" | tr '|' '\n'; return; fi
+ if ! command -v python3 >/dev/null; then
+  local item
+  while IFS= read -r item; do
+   [[ -n $item ]] || continue
+   case $item in
+    00\ *|99\ *) paint '1;31' "$item";;
+    ◆*) paint '1;36' "$item";;
+    *) if [[ $item =~ ^([0-9]+)([[:space:]]+)(.*)$ ]]; then paint '1;32' "${BASH_REMATCH[1]}"; printf '%s%s' "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"; else printf '%s' "$item"; fi;;
+   esac
+   printf '\n'
+  done < <(printf '%s\n' "$1" "$2" | tr '|' '\n')
+  return
+ fi
  python3 -c 'import sys,unicodedata as u,re
 w=int(sys.argv[1]); a,b=sys.argv[2].split("|"),sys.argv[3].split("|"); color=sys.argv[4]=="1"
 def cells(s): return sum(0 if u.combining(c) else 2 if u.east_asian_width(c) in "WF" else 1 for c in s)
@@ -1536,7 +1540,7 @@ proxy_change() (
   echo '临时测试失败可能是网络、远端认证、TLS 或 IP 查询站点问题。'
   if [[ $op != add ]]; then err '修改现有出站必须通过测试，原配置保留'; exit 1; fi
   echo '可保存为未验证的备用出站；不会切换默认出口或分流规则。'
-  read -rp '仍要保存请输入 SAVE：' choice || exit 1
+  read -rp "$(ui_prompt '仍要保存请输入 SAVE：')" choice || exit 1
   [[ $choice == SAVE ]] || { echo '已取消'; exit 0; }
  else
   msg OK '出站连通性测试通过'
@@ -1706,7 +1710,7 @@ proxy_import() (
  t=$(ask '新出站唯一标签' relay-import) || exit 1
  [[ $t =~ ^[A-Za-z0-9_.-]+$ && $t != direct && $t != reject ]] || { err '标签无效'; exit 1; }
  jq -e --arg t "$t" 'any(.outbounds[];.tag==$t)' "$C" >/dev/null && { err '标签重复'; exit 1; }
- read -rs -p '粘贴单条分享链接（不回显）: ' link || exit 1
+ read -rs -p "$(ui_prompt '粘贴单条分享链接（不回显）: ')" link || exit 1
  echo
  printf '%s' "$link" | parse_share_link "$t" > "$w/o" || exit 1
  unset link
@@ -1729,7 +1733,7 @@ proxy_import() (
  exp=$(ask '预期出口 IP（回车仅验证连通性）' '') || exit 1
  if ! probe "$w/resolved" "$exp"; then
   echo '测试失败，可保留为未验证备用节点，不切换默认出口或分流规则。'
-  read -rp '仍要保存请输入 SAVE：' choice || exit 1
+  read -rp "$(ui_prompt '仍要保存请输入 SAVE：')" choice || exit 1
   [[ $choice == SAVE ]] || exit 0
  fi
  confirm '添加出站配置（将重启 sing-box）?' || exit 0
@@ -2988,7 +2992,7 @@ dns_server_set() (
  [[ -s $C ]] || { err '请先初始化服务'; exit 1; }
  ui_menu_title 'DNS 服务商预设'
  columns '01 系统默认 DNS|02 Cloudflare|03 Google|04 Quad9' '05 AdGuard|06 阿里云 DNS|07 DNSPod|08 自定义 DNS'
- echo '00 返回'
+ columns '00 返回' ''
  read -rp "$(ui_prompt '请选择服务商：')" choice || exit 1
  case $choice in
   0|00) exit 0;;
@@ -3003,7 +3007,7 @@ dns_server_set() (
   *) err '无效选项'; exit 1;;
  esac
  if [[ $choice != 1 && $choice != 01 ]]; then
-  echo '01 UDP | 02 TCP | 03 DoH | 04 DoT | 05 DoQ | 06 DoH3'
+  columns '01 UDP|02 TCP|03 DoH' '04 DoT|05 DoQ|06 DoH3'
   protocol=$(ask '选择协议（部分服务商不支持所有协议）' 03) || exit 1
   case $protocol in 1|01) t=udp;; 2|02) t=tcp;; 3|03) t=https; p=443;; 4|04) t=tls; p=853;; 5|05) t=quic; p=853;; 6|06) t=h3; p=443;; *) err '无效协议'; exit 1;; esac
   # Conservative verified presets: other combinations require custom input.
@@ -3147,7 +3151,7 @@ ipv6_change() (
  [[ ! -e $IPV6_CONF || -s $IPV6_STATE ]] || { err '已存在无原始记录的 IPv6 配置，请先手动处理'; exit 1; }
  echo '系统级操作影响所有网卡、IPv6 回环地址及依赖 IPv6 的服务。请使用 IPv4 SSH；容器可能无权限。'
  if [[ $v == 1 ]]; then
-  read -rp '确认禁用请输入 DISABLE：' answer || exit 1
+  read -rp "$(ui_prompt '确认禁用请输入 DISABLE：')" answer || exit 1
   [[ $answer == DISABLE ]] || exit 0
  else
   confirm '启用所有接口 IPv6 并持久化？' || exit 0
@@ -3193,7 +3197,7 @@ ipv4_only_mode() (
  if [[ -s $POLICY ]] && jq -e '.saved!=null' "$POLICY" >/dev/null; then err '请先恢复智能分流，再启用一键模式'; exit 1; fi
  echo '将设置 DNS 为 ipv4_only、拒绝 IPv6 目标、禁用系统 IPv6。影响所有入站与中转。请使用 IPv4 SSH；IPv6 专用节点可能不可用。'
  echo 'Argo 已配置时另行检查并确认 IPv4 网络修复；不会无条件覆盖现有隧道配置。'
- read -rp '确认请输入 IPV4ONLY：' answer || exit 1
+ read -rp "$(ui_prompt '确认请输入 IPV4ONLY：')" answer || exit 1
  [[ $answer == IPV4ONLY ]] || exit 0
  w=$(mktemp -d) || exit 1; trap 'rm -rf "$w"' EXIT
  ipv6_capture > "$w/before" || exit 1
@@ -3236,7 +3240,7 @@ dns_menu(){
  columns '01 查看当前 DNS 配置|02 检测 IPv4 / IPv6|03 自动选择解析策略|04 仅使用 IPv4|05 优先使用 IPv4|06 仅使用 IPv6' '07 优先使用 IPv6|08 设置 DNS 服务器|09 DNS 解析测试|10 恢复原始 DNS 配置|11 主备 DNS 切换|12 DNS 连通及耗时测试'
  columns '13 系统 IPv6 状态|14 禁用系统 IPv6' '15 恢复系统 IPv6|16 启用系统 IPv6'
  columns '17 IPv6 拦截状态|18 拦截 IPv6 流量' '19 解除 IPv6 拦截|20 一键 IPv4-only 模式'
- echo '00 返回'
+ columns '00 返回' ''
  read -rp "$(ui_prompt '请选择操作：')" n || return
  case $n in
   1|01) dns_show;; 2|02) dns_network;; 3|03) dns_auto;; 4|04) dns_strategy ipv4_only;; 5|05) dns_strategy prefer_ipv4;;
@@ -3282,7 +3286,7 @@ acme_issue(){
  else
   cred="$ACME_DIR/$domain.cloudflare.ini"
   echo 'Cloudflare Token 仅授权对应 Zone 的 DNS Edit / Zone Read；不会显示或写入日志。'
-  read -rsp 'Cloudflare API Token: ' token || return 1
+  read -rsp "$(ui_prompt 'Cloudflare API Token: ')" token || return 1
   echo
   [[ $token =~ ^[A-Za-z0-9_-]+$ ]] || { err 'Token 格式无效'; return 1; }
   [[ ! -e $cred ]] || { err '已有凭据文件，请先检查，不覆盖'; return 1; }
@@ -3571,7 +3575,7 @@ acme_menu(){
  while true; do
  ui_menu_title 'TLS 证书管理'
  columns '01 安装 ACME 工具|02 HTTP-01 域名签发|03 Cloudflare DNS 签发|04 通配符证书签发|05 导入已有证书|06 查看证书信息|07 查看证书有效期' '08 部署证书至节点|09 手动续期证书|10 自动续期管理|11 证书公钥指纹|12 TCP TLS 连接验证|13 恢复备份证书|14 删除 ACME 证书|15 独立证书续期绑定|16 查看续期绑定|17 解除续期绑定|18 模拟续期测试'
- echo '00 返回'
+ columns '00 返回' ''
  read -rp "$(ui_prompt '请选择操作：')" n || return
  case $n in
   1|01) acme_install;; 2|02) acme_issue http;; 3|03) acme_issue dns;; 4|04) acme_issue wildcard;; 5|05) acme_import;; 6|06) acme_info;; 7|07) acme_expiry;;
@@ -3727,7 +3731,7 @@ security_menu(){
  while true; do
  ui_menu_title '安全防护管理'
  columns '01 安全防护状态|02 异常 IP 统计|03 安装 Fail2ban|04 启用自动防护|05 停止自动防护|06 设置防护阈值' '07 查看封禁列表|08 手动封禁 IP|09 解除 IP 封禁|10 白名单管理|11 实时防护日志|12 卸载安全防护'
- echo '00 返回'
+ columns '00 返回' ''
  read -rp "$(ui_prompt '请选择操作：')" n || return
  case $n in
   1|01) sec_status;; 2|02) sec_stats;; 3|03) sec_install;; 4|04) sec_configure true;; 5|05) sec_configure false;; 6|06) sec_configure tune;;
@@ -3798,7 +3802,7 @@ group_menu(){
  shift 3
  local -a actions=("$@")
  while true; do
-  ui_menu_title "$title"; columns "$left" "$right"; echo '00 返回'
+  ui_menu_title "$title"; columns "$left" "$right"; columns '00 返回' ''
   read -rp "$(ui_prompt '请选择操作：')" n || return
   [[ $n == 0 || $n == 00 ]] && return 0
   if [[ $n =~ ^[0-9]{1,2}$ ]]; then
