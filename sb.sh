@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.22
+VERSION=2.4.23
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -569,6 +569,54 @@ argo_menu(){
  esac
  if [[ $n != 15 ]]; then ui_pause || return; fi
  done
+}
+
+core_version_check(){
+ local current='' local_state='未安装' info tag remote normalized base ordered
+ local number='(0|[1-9][0-9]*)' identifier='[0-9A-Za-z-]+'
+ local version="${number}[.]${number}[.]${number}"
+ local suffix="$identifier([.]$identifier)*"
+ local installed_pattern="^sing-box version (v?$version(-$suffix)?([+]$suffix)?)$"
+ if command -v sing-box >/dev/null; then
+  local_state='无法读取'
+  if info=$(sing-box version 2>/dev/null) && [[ ${info%%$'\n'*} =~ $installed_pattern ]]; then
+   current=${BASH_REMATCH[1]#v}
+  fi
+ fi
+ printf '本机核心版本：%s\n' "${current:-$local_state}"
+
+ need curl jq || return 1
+ if ! tag=$(curl -fsSL --connect-timeout 5 --max-time 12 \
+   -H 'Accept: application/vnd.github+json' \
+   https://api.github.com/repos/SagerNet/sing-box/releases/latest |
+   jq -er 'select(.draft == false and .prerelease == false) | .tag_name | strings') ||
+    [[ ! $tag =~ ^v?$version$ ]]; then
+  err '无法获取远程稳定版，请检查 GitHub 连接后重试'
+  return 1
+ fi
+ remote=${tag#v}
+ printf '远程稳定版本：%s\n' "$remote"
+ printf '发布页面：https://github.com/SagerNet/sing-box/releases/tag/%s\n' "$tag"
+
+ if [[ -z $current ]]; then
+  [[ $local_state == '未安装' ]] && return 0
+  err '无法识别本机核心版本，比较未完成'
+  return 1
+ fi
+ normalized=${current%%+*}
+ base=${normalized%%-*}
+ if [[ $base == "$remote" && $normalized == "$base" ]]; then
+  echo '比较结果：本机与远程稳定版一致'
+ elif [[ $base == "$remote" ]]; then
+  echo '比较结果：本机是同版本的预发布版，远程已发布稳定版'
+ else
+  ordered=$(printf '%s\n' "$base" "$remote" | LC_ALL=C sort -V) || return 1
+  if [[ ${ordered%%$'\n'*} == "$base" ]]; then
+   echo '比较结果：远程稳定版更新'
+  else
+   echo '比较结果：本机版本号高于远程稳定版'
+  fi
+ fi
 }
 
 install_core(){
@@ -2217,7 +2265,7 @@ sing-box Manager v$VERSION
       sb -v | --version
 
 不带参数：打开交互式菜单。
-除帮助和版本查询外，管理命令需要 root 权限。
+除帮助、版本查询和核心版本对比外，管理命令需要 root 权限。
 
 安装及更新
   install-manager        安装当前脚本到 /usr/local/bin/sb
@@ -2225,6 +2273,7 @@ sing-box Manager v$VERSION
   uninstall-service      彻底卸载代理服务及管理器（删除配置和备份）
   uninstall-manager      同上（兼容旧命令，行为已变更）
   update                 安装/更新 sing-box 核心
+  core-version-check     对比本机核心和上游最新稳定版
   init / install-service / inbounds
                          安装服务及入站管理菜单
   init-standalone        独立代理初始化
@@ -3821,7 +3870,7 @@ logs_menu(){
 }
 main_choice(){
  case $1 in
-  01|1) group_menu '核心管理' '01 查看核心版本' '02 安装/更新核心' core-version update;;
+  01|1) group_menu '核心管理' '01 查看核心版本' '02 安装/更新核心|03 对比远程核心版本' core-version update core-version-check;;
   02|2) service_menu;;
   03|3) proxy_menu;;
   04|4) route_manage;;
@@ -3917,6 +3966,15 @@ menu(){ local n; while true; do
  ui_pause || return
  done; }
 
-dispatch(){ local n=${1:-}; if [[ $n =~ ^0[0-9]$ ]]; then n=$((10#$n)); fi; case $n in '') menu;; menu) if [[ -z ${2:-} ]]; then menu; elif [[ $2 == 20 ]]; then self_update_cli; else main_choice "$2"; fi;; 35|self-update) self_update_cli;; 99|uninstall-service|uninstall-manager) uninstall_manager_cli;; 36|argo) argo_menu;; argo-stability) argo_stability_menu;; 37|dns) dns_menu;; 38|cert|certificate) acme_menu;; 39|security) security_menu;; security-stats) sec_stats;; core-version) sing-box version;; cert-renew) acme_renew;; syntax-check) manager_syntax;; core-check) manager_core_check;; uri-test) manager_uri_test;; udp-test) [[ -n ${2:-} ]] && proxy_udp_test "$2" "${3:-3}" "${4:-new}";; env) env_report;; 18|diagnose) env_report; diagnose;; add-snell) inbound_add snell;; 2|init|install-service|inbounds) service_menu;; add-inbound) inbound_add "${2:-anytls}";; delete-inbound) inbound_delete;; 26|bbr) bbr_menu;; init-standalone) init_role standalone;; 10|outbounds) proxy_menu;; import-node|import-outbound) proxy_import;; export-outbound|export-node) proxy_export;; change-relay) proxy_change edit;; test-outbound) [[ -n ${2:-} ]] && proxy_test "$2" "${3:-}";; *) legacy_dispatch "$n" "${@:2}";; esac; }
+dispatch(){ local n=${1:-}; if [[ $n =~ ^0[0-9]$ ]]; then n=$((10#$n)); fi; case $n in '') menu;; menu) if [[ -z ${2:-} ]]; then menu; elif [[ $2 == 20 ]]; then self_update_cli; else main_choice "$2"; fi;; 35|self-update) self_update_cli;; 99|uninstall-service|uninstall-manager) uninstall_manager_cli;; 36|argo) argo_menu;; argo-stability) argo_stability_menu;; 37|dns) dns_menu;; 38|cert|certificate) acme_menu;; 39|security) security_menu;; security-stats) sec_stats;; core-version) sing-box version;; core-version-check) core_version_check;; cert-renew) acme_renew;; syntax-check) manager_syntax;; core-check) manager_core_check;; uri-test) manager_uri_test;; udp-test) [[ -n ${2:-} ]] && proxy_udp_test "$2" "${3:-3}" "${4:-new}";; env) env_report;; 18|diagnose) env_report; diagnose;; add-snell) inbound_add snell;; 2|init|install-service|inbounds) service_menu;; add-inbound) inbound_add "${2:-anytls}";; delete-inbound) inbound_delete;; 26|bbr) bbr_menu;; init-standalone) init_role standalone;; 10|outbounds) proxy_menu;; import-node|import-outbound) proxy_import;; export-outbound|export-node) proxy_export;; change-relay) proxy_change edit;; test-outbound) [[ -n ${2:-} ]] && proxy_test "$2" "${3:-}";; *) legacy_dispatch "$n" "${@:2}";; esac; }
 
-if [[ ${BASH_SOURCE[0]} == "$0" ]]; then case ${1:-} in -h|--help|help) show_help; exit 0;; -v|--version|version) printf "sb v%s\n" "$VERSION"; exit 0;; esac; [[ $EUID == 0 ]] || { err '请使用 root'; exit 1; }; case ${1:-} in install-manager|self-update|35|uninstall-manager|uninstall-service|99) ;; *) policy_migrate || exit 1;; esac; dispatch "$@"; fi
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+ case ${1:-} in
+  -h|--help|help) show_help; exit 0;;
+  -v|--version|version) printf 'sb v%s\n' "$VERSION"; exit 0;;
+  core-version-check) dispatch "$@"; exit $?;;
+ esac
+ [[ $EUID == 0 ]] || { err '请使用 root'; exit 1; }
+ case ${1:-} in install-manager|self-update|35|uninstall-manager|uninstall-service|99) ;; *) policy_migrate || exit 1;; esac
+ dispatch "$@"
+fi
