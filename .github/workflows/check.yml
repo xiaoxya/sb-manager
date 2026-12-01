@@ -52,12 +52,12 @@ jobs:
       - name: Local TCP and UDP interoperability
         run: python3 tests/loopback.py
 
-  business-qr:
+  node-qr:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - name: Install local QR encoder
         run: sudo apt-get update && sudo apt-get install -y qrencode
-      - name: Business routing and QR regression
-        run: bash -n tests/business-qr.sh && bash tests/business-qr.sh
+      - name: Ordinary node QR and UI regression
+        run: bash -n tests/node-qr.sh && bash tests/node-qr.sh
