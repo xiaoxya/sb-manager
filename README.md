@@ -2,7 +2,7 @@
 
 面向 Debian / Ubuntu 的 sing-box 部署、节点管理、智能分流及维护工具。支持单 VPS、双 VPS 和多落地出站架构，不限制服务器所在地区。
 
-**当前版本：v2.4.19** · 目标核心版本：sing-box 1.14.x · Bash / systemd
+**当前版本：v2.4.20** · 目标核心版本：sing-box 1.14.x · Bash / systemd
 
 ## 功能
 
@@ -517,3 +517,7 @@ UDP DNS 探测默认每目标3次，可用 `sb udp-test TAG 1–20` 指定次数
 ## v2.4.19 TLS 分享链接兼容性
 
 节点详情新增 07 v2rayN / Xray 链接与二维码（VLESS TLS、Trojan TLS 使用叶证书 DER SHA256 十六进制 pcs），08 sing-box 指纹链接与二维码（SPKI SHA256 Base64），09 查看证书双指纹。原通用链接保留。AnyTLS、Hysteria2、TUIC 不提供 Xray 专用链接；客户端 URI 支持情况需确认。固定叶证书在续期后需重新导出；推荐可信 CA 证书。未运行真实 v2rayN GUI。
+
+## v2.4.20 VLESS WebSocket TLS 可选
+
+入站管理 05 → 06 VLESS WebSocket（TLS 可选），默认开启 TLS；关闭时默认端口 8080、监听 127.0.0.1，跳过证书/SNI/指纹生成，非回环监听需明确确认。普通 WS 不提供传输层加密，建议仅用于可信内网或 TLS 反代回源。普通公网分享链接使用 security=none&type=ws，所有链接配置档及二维码均复用该 URI，不附加证书指纹；本地回环入站仍不生成公网分享链接。出站 URI 导入仅允许无 TLS 的 WS 且无 Vision Flow 或 TLS 参数。既有节点配置不变，未直接测试 v2rayN GUI。新增核心配置与 URI 回归测试。

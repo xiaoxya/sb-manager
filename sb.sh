@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.19
+VERSION=2.4.20
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -968,6 +968,12 @@ for i in c['inbounds']:
    if user.get('flow'): q['flow']=user['flow']
    name=i.get('tag','vless-reality')+'-'+(user.get('name') or 'client')
    print(f"vless://{u.quote(uuid,safe='')}@{h}:{p}?{u.urlencode(q)}#{u.quote(name,safe='')}")
+ elif t=='vless' and not tls.get('enabled') and (i.get('transport') or {}).get('type')=='ws':
+  tr=i['transport']
+  q={'encryption':'none','security':'none','type':'ws','path':tr.get('path','/')}
+  for user in i.get('users',[]):
+   if not user.get('uuid') or user.get('flow'): continue
+   print(f"vless://{u.quote(user['uuid'],safe='')}@{h}:{p}?{u.urlencode(q)}#{u.quote(i['tag'],safe='')}")
  elif t in ('trojan','tuic') or (t=='vless' and tls.get('enabled') and not tls.get('reality',{}).get('enabled')):
   q={'sni':s,'security':'tls'}
   try:
@@ -1042,6 +1048,7 @@ for n in config.get('inbounds',[]):
   print('  '+k+' : '+clean(v))
  if tr.get('type')=='ws':
   print('  WebSocket Host : '+clean(tls.get('server_name') or '未设置'))
+  if not tls.get('enabled'): print('  注意：普通 WebSocket 无传输层加密。')
   print('  WebSocket Path : '+clean(tr.get('path','/')))
  if n.get('method'): print('  加密方法 : '+clean(n['method']))
  if t in ('anytls','hysteria2'):
@@ -1665,7 +1672,11 @@ def parse(raw,tag):
   check(g("flow") in ("","xtls-rprx-vision"),"不支持的 Flow")
   if g("flow"): o["flow"]=g("flow")
   sec=g("security","none")
-  check(sec in ("reality","tls"),"仅支持 VLESS REALITY 或 TLS")
+  check(sec in ("reality","tls","none"),"不支持的 VLESS 安全类型")
+  if sec=="none":
+   check(transport=="ws" and not g("flow"),"无 TLS 仅支持普通 WebSocket")
+   check(not any(g(k) for k in ("sni","peer","fp","pbk","sid","spx","alpn","insecure","allowInsecure","pinSHA256","certificate_public_key_sha256")),"无 TLS 链接不得包含 TLS 参数")
+   return o
   t=tls()
   check(not t.get("insecure"),"VLESS 不允许关闭证书验证")
   if sec=="reality":
@@ -2275,6 +2286,7 @@ manager_uri_test() (
  local uri tag
  local -a cases=(
  'vless://12345678-1234-4234-8234-123456789abc@example.com:443?security=tls&type=ws&path=%2Fws'
+ 'vless://12345678-1234-4234-8234-123456789abc@example.com:8080?security=none&type=ws&path=%2Fws'
  'anytls://test@example.com:443?security=tls&headerType=none'
  'hysteria2://test@example.com:443?sni=example.com'
  'trojan://test@example.com:443?sni=example.com'
@@ -2413,7 +2425,7 @@ inbound_password(){
 }
 inbound_add() (
  w=''; created=''; committed=0
- local type tag base i p default mode listen pw ws_path flow cc user sni='' cp='' kp='' keys priv uuid sid target method bytes v shape certsource='无' rows choice source_c source_k domain u g transport default_sni
+ local type tag base i p default mode listen pw ws_path flow cc user sni='' cp='' kp='' keys priv uuid sid target method bytes v shape certsource='无' rows choice source_c source_k domain u g transport default_sni ws_tls=on
  [[ -s $C ]] || { err '请先安装服务'; exit 1; }
  need jq openssl sing-box ss python3 || exit 1
  umask 077
@@ -2422,7 +2434,7 @@ inbound_add() (
  trap 'if [[ -n ${created:-} && ${committed:-0} == 0 ]] && jq -e --arg p "$created/" "all(.inbounds[]?; ((.tls.certificate_path//\"\")|startswith(\$p)|not) and ((.tls.key_path//\"\")|startswith(\$p)|not))" "$C" >/dev/null 2>&1; then rm -rf -- "$created"; fi; [[ -z ${w:-} ]] || rm -rf -- "$w"' EXIT
  cp "$C" "$w/base" || exit 1
  ui_menu_title '添加协议入站'
- columns '◆ 常用代理协议|01 Hysteria2|02 AnyTLS|03 VLESS REALITY|04 Shadowsocks 2022|05 Snell' '◆ 扩展代理协议|06 VLESS WS + TLS|07 VLESS TCP + TLS|08 Trojan TLS|09 TUIC v5|10 SOCKS5 / HTTP'
+ columns '◆ 常用代理协议|01 Hysteria2|02 AnyTLS|03 VLESS REALITY|04 Shadowsocks 2022|05 Snell' '◆ 扩展代理协议|06 VLESS WebSocket（TLS 可选）|07 VLESS TCP + TLS|08 Trojan TLS|09 TUIC v5|10 SOCKS5 / HTTP'
  ui_separator
  columns '11 导入原生入站 JSON' '00 返回'
  ui_separator
@@ -2435,6 +2447,10 @@ inbound_add() (
  else type=$selected; fi
  if [[ $type == json ]]; then inbound_import; exit $?; fi
  case $type in hysteria2) default=443; transport=UDP; base=hy2-in;; anytls) default=59007; transport=TCP; base=anytls-in;; vless) default=443; transport=TCP; base=vless-reality-in;; shadowsocks) default=18834; transport=TCP/UDP; base=ss-in;; snell) default=8443; transport=TCP; base=snell-in;; vless-ws|vless-tls|trojan) default=443; transport=TCP; base=$type-in;; tuic) default=443; transport=UDP; base=tuic-in;; mixed) default=1080; transport=TCP/UDP; base=mixed-in;; *) err '不支持的协议'; exit 1;; esac
+ if [[ $type == vless-ws ]]; then
+  ws_tls=$(choose_existing 'WebSocket TLS 模式' on $'on\t启用 TLS（推荐）\noff\t关闭 TLS（仅建议可信内网或 TLS 反代回源）') || exit 0
+  if [[ $ws_tls == off ]]; then default=8080; fi
+ fi
  tag=$base; i=2
  while jq -e --arg t "$tag" 'any(.inbounds[]?;.tag==$t)' "$w/base" >/dev/null; do tag="$base-$i"; ((i+=1)); done
  tag=$(ask '新入站唯一标签' "$tag") || exit 1
@@ -2458,10 +2474,19 @@ inbound_add() (
  done
  msg OK "监听端口 $p/$transport 可用（部署前再次检查）"
  echo 'NAT VPS 请确认供应商允许此端口及公网映射；不会自动修改防火墙。'
- choice=0.0.0.0; [[ $type != mixed ]] || choice=127.0.0.1
+ choice=0.0.0.0; [[ $type != mixed && $ws_tls != off ]] || choice=127.0.0.1
  listen=$(choose_existing '监听地址' "$choice" $'0.0.0.0\tIPv4 全部\n::\tIPv6 通配（双栈取决于系统）\n127.0.0.1\t本地 IPv4\ncustom\t自定义') || exit 0
  if [[ $listen == custom ]]; then listen=$(ask '本机监听 IP' '') || exit 1; fi
  python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1])' "$listen" || { err '监听 IP 无效'; exit 1; }
+ if [[ $type == vless-ws && $ws_tls == off ]]; then
+  if [[ $listen != 127.0.0.1 && $listen != ::1 ]]; then
+   msg WARN '普通 WebSocket 不提供传输加密；UUID 及明文应用数据可能被截获。建议仅可信内网或 TLS 反代回源。'
+   confirm '仍在非回环地址监听无 TLS 的 VLESS WS？' || exit 0
+  fi
+  uuid=$(sing-box generate uuid) || exit 1
+  ws_path=$(ask_ws_path /ws) || exit 1
+  jq -n --arg t "$tag" --arg l "$listen" --argjson p "$p" --arg id "$uuid" --arg path "$ws_path" '{type:"vless",tag:$t,listen:$l,listen_port:$p,users:[{name:"client",uuid:$id}],transport:{type:"ws",path:$path}}' > "$w/node" || exit 1
+ else
  case $type in
  hysteria2|anytls|vless-ws|vless-tls|trojan|tuic)
   pw=''
@@ -2549,12 +2574,15 @@ inbound_add() (
    jq -n --arg t "$tag" --arg l "$listen" --argjson p "$p" --arg pw "$pw" --arg m "$shape" '{type:"snell",tag:$t,listen:$l,listen_port:$p,version:5,psk:$pw,obfs_mode:$m}' > "$w/node" || exit 1
   fi;;
  esac
+ fi
  jq --slurpfile n "$w/node" '.inbounds += $n' "$w/base" > "$w/new" || exit 1
  ui_menu_title '新入站配置确认'
  printf '协议：%s\n标签：%s\n监听：%s / %s / %s\n证书来源：%s\n' "$type" "$tag" "$listen" "$p" "$transport" "$certsource"
  echo '路由：继承现有全局策略'
  [[ -z $sni ]] || printf 'TLS SNI：%s\n' "$sni"
- [[ $type != vless-ws ]] || printf 'WebSocket Host（TLS 接入域名）：%s\nWebSocket Path：%s\n' "$sni" "$ws_path"
+ if [[ $type == vless-ws ]]; then
+  printf 'TLS 模式：%s\nWebSocket Host：%s\nWebSocket Path：%s\n' "$ws_tls" "${sni:-未设置}" "$ws_path"
+ fi
  [[ $certsource != acme ]] || echo '注意：独立 ACME 副本需要手动绑定续期（TLS 证书菜单 15）。'
  check "$w/new" || { err '核心不支持该参数或完整配置校验失败'; exit 1; }
  msg OK '完整配置校验通过'

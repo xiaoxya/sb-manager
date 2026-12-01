@@ -72,3 +72,12 @@ assert y["certificate_public_key_sha256"]==[base64.b64encode(hashlib.sha256(spki
 assert "insecure" not in x
 print("[PASS] Xray leaf pin and sing-box SPKI URI profiles")
 PYPIN
+jq '.inbounds += [{type:"vless",tag:"plain-ws",listen:"0.0.0.0",listen_port:8080,users:[{uuid:"12345678-1234-4234-8234-123456789abc"}],transport:{type:"ws",path:"/plain"}}]' "$C" > "$tmp/new"
+mv "$tmp/new" "$C"
+for profile in default xray singbox; do
+ node_links plain-ws "$profile" > "$tmp/plain"
+ grep -F 'security=none&type=ws&path=%2Fplain#plain-ws' "$tmp/plain"
+ parse_share_link fixture < "$tmp/plain" | jq -e '(.tls|not) and .transport.type=="ws" and .transport.path=="/plain"'
+done
+if printf '%s' 'vless://12345678-1234-4234-8234-123456789abc@example.com:8080?security=none&type=ws&sni=example.com' | parse_share_link fixture; then exit 1; fi
+echo '[PASS] non-TLS WebSocket link profiles and parser'

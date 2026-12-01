@@ -16,6 +16,7 @@ nodes=[
  dict(type="hysteria2",users=[dict(name="client",password="fixture")],tls=tls),
  dict(type="vless",users=[dict(name="client",uuid=uid)],tls=tls),
  dict(type="vless",users=[dict(name="client",uuid=uid)],tls=tls,transport=dict(type="ws",path="/ws")),
+ dict(type="vless",users=[dict(name="client",uuid=uid)],transport=dict(type="ws",path="/ws")),
  dict(type="trojan",users=[dict(name="client",password="fixture")],tls=tls),
  dict(type="tuic",users=[dict(name="client",uuid=uid,password="fixture")],tls=dict(tls,alpn=["h3"]),congestion_control="bbr"),
  dict(type="mixed",users=[dict(username="client",password="fixture")]),
@@ -32,6 +33,7 @@ for f in "$w"/in-*.json; do
 done
 for uri in \
  'vless://12345678-1234-4234-8234-123456789abc@example.com:443?security=tls&type=ws&path=%2Fws' \
+ 'vless://12345678-1234-4234-8234-123456789abc@example.com:8080?security=none&type=ws&path=%2Fws' \
  'trojan://fixture@example.com:443?sni=example.com' \
  'tuic://12345678-1234-4234-8234-123456789abc:fixture@example.com:443?congestion_control=bbr' \
  'socks5://user:fixture@example.com:1080' \
