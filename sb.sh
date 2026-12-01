@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.17
+VERSION=2.4.18
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -1035,12 +1035,9 @@ node_terminal_qr(){
   qrencode -t UTF8 -m 4
  fi
 }
+# Keep the URI on one logical line; let the terminal handle visual wrapping.
 node_display_uri(){
- if [[ -t 1 ]]; then
-  printf '%s\n' "$1" | fold -w "$(ui_width)"
- else
-  printf '%s\n' "$1"
- fi
+ printf '%s\n' "$1"
 }
 # QR content is piped via stdin; never contact a remote QR service.
 node_qr_need(){

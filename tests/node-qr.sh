@@ -29,3 +29,24 @@ qrencode -t PNG -o "$tmp/qr.png" < "$tmp/links"
 TERM=dumb columns '01 操作|00 返回' '' > "$tmp/ui"
 if grep -q $'\033' "$tmp/ui"; then exit 1; fi
 echo '[PASS] ordinary node QR, overview and UI'
+# Exercise the TTY branch: a redirected-only test cannot catch hard wrapping.
+python3 - <<'PYTTY'
+import os,pty,subprocess
+uri="vless://12345678-1234-4234-8234-123456789abc@example.com:443?encryption=none&security=reality&sni=example.com&fp=chrome&pbk="+"A"*43+"&sid=12345678&type=tcp&flow=xtls-rprx-vision#test-node"
+master,slave=pty.openpty()
+p=subprocess.Popen(["bash","-c",'source ./sb.sh; node_display_uri "$1"',"bash",uri],stdout=slave,stderr=subprocess.PIPE,env={**os.environ,"TERM":"xterm","COLUMNS":"80"})
+os.close(slave)
+data=b""
+while True:
+ try:
+  chunk=os.read(master,4096)
+  if not chunk: break
+  data+=chunk
+ except OSError as e:
+  if e.errno!=5: raise
+  break
+os.close(master)
+assert p.wait()==0,p.stderr.read()
+assert data.replace(b"\r\n",b"\n")==uri.encode()+b"\n",repr(data)
+print("[PASS] long VLESS URI remains one logical line on TTY")
+PYTTY
