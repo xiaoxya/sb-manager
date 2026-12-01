@@ -63,3 +63,21 @@ grep -F 'TLS / SNI : proxy.example.net' "$tmp/overview"
 grep -F '精确域名 : maps.google.com' "$tmp/overview"
 node_links sb-biz-anytls | grep -F 'sni=proxy.example.net' >/dev/null
 echo '[PASS] destination domain and certificate SNI separation'
+# Check the interactive defaults without changing a live service.
+grep -F '01 创建免流节点' "$(dirname "$0")/../sb.sh" >/dev/null
+if grep -F '01 创建业务节点' "$(dirname "$0")/../sb.sh"; then echo '[FAIL] obsolete menu label'; exit 1; fi
+grep -F "choose_existing '接入协议' vless-ws" "$(dirname "$0")/../sb.sh" >/dev/null
+jq '.inbounds += [(.inbounds[1]|.tag="sb-biz-ws"|.type="vless"|.listen_port=23459|.users=[{name:"client",uuid:"11111111-1111-4111-8111-111111111111"}]|.transport={type:"ws",path:"/ws"})]' "$C" > "$tmp/ws-base"
+business_rules_build "$tmp/ws-base" sb-biz-ws '{"domain":["maps.google.com"]}' direct > "$tmp/ws"
+business_guard "$tmp/ws"
+C="$tmp/ws"
+node_links sb-biz-ws > "$tmp/ws-uri"
+python3 - "$tmp/ws-uri" <<'PY'
+import pathlib,sys,urllib.parse as u
+uri=u.urlsplit(pathlib.Path(sys.argv[1]).read_text().strip())
+q=u.parse_qs(uri.query)
+assert uri.scheme=="vless" and q["type"]==["ws"] and q["path"]==["/ws"]
+assert q["sni"]==["proxy.example.net"] and q["security"]==["tls"]
+assert "maps.google.com" not in uri.query
+PY
+echo '[PASS] WS defaults and separate TLS/domain settings'

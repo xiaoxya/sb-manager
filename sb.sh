@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.10
+VERSION=2.4.11
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -2348,7 +2348,7 @@ inbound_add() (
  if [[ $business == business ]]; then
   ui_menu_title '创建免流节点'
   echo '业务域名用于实际目的地址匹配，不改变 TLS Host/SNI，不代表运营商免计费。'
-  type=$(choose_existing '接入协议' anytls $'vless-ws\tVLESS WebSocket + TLS\ntrojan\tTrojan TLS\nanytls\tAnyTLS\nvless-tls\tVLESS TCP + TLS') || exit 0
+  type=$(choose_existing '接入协议' vless-ws $'vless-ws\tVLESS WebSocket + TLS（默认）\ntrojan\tTrojan TLS\nanytls\tAnyTLS\nvless-tls\tVLESS TCP + TLS') || exit 0
  else
  ui_menu_title '添加协议入站'
  columns '◆ 常用代理协议|01 Hysteria2|02 AnyTLS|03 VLESS REALITY|04 Shadowsocks 2022|05 Snell' '◆ 扩展代理协议|06 VLESS WS + TLS|07 VLESS TCP + TLS|08 Trojan TLS|09 TUIC v5|10 SOCKS5 / HTTP'
@@ -2798,11 +2798,11 @@ business_menu(){
   ui_menu_title '免流节点管理'
   business_list
   echo '业务预设不代表运营商免计费；仅用于实际目的域名分流。'
-  columns '◆ 节点配置|01 创建业务节点|02 查看现有节点|03 修改业务域名与出站|04 删除指定节点|05 导出节点信息' '◆ 检测与维护|06 业务域名管理|07 TLS 证书管理|08 节点配置及 DNS 检查|09 实时连接日志|10 连接日志统计'
+  columns '◆ 节点配置|01 创建免流节点|02 查看现有节点|03 修改业务域名与出站|04 删除指定节点|05 导出节点信息' '◆ 检测与维护|06 业务域名管理|07 TLS 证书管理|08 节点配置及 DNS 检查|09 实时连接日志|10 连接日志统计'
   ui_separator; columns '00 返回' ''; ui_separator
   read -rp "$(ui_prompt '请选择操作：')" n || return
   case $n in
-   1|01) inbound_add anytls business;;
+   1|01) inbound_add vless-ws business;;
    2|02) t=$(business_select) && node_detail_menu "$t"; continue;;
    3|03) t=$(business_select) && business_domain_edit "$t";;
    4|04) business_delete;;
