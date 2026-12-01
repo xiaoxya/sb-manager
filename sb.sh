@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.12
+VERSION=2.4.13
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -979,7 +979,10 @@ for i in c['inbounds']:
     tr=i.get('transport') or {}
     if tr.get('type','tcp') not in ('tcp','ws'): continue
     v.update(encryption='none',type=tr.get('type','tcp'))
-    if v['type']=='ws': v['path']=tr.get('path','/')
+    if v['type']=='ws':
+     v['path']=tr.get('path','/')
+     # Use the authorized TLS endpoint identity, not a destination routing rule.
+     if s: v['host']=s
     if user.get('flow'): v['flow']=user['flow']
    elif t=='tuic':
     auth=u.quote(user['uuid'],safe='')+':'+u.quote(user['password'],safe='')
@@ -1023,6 +1026,9 @@ for n in config.get('inbounds',[]):
  print('╭─ 基础信息 · NODE INFO')
  for k,v in [('节点名称',n.get('tag','-')),('协议类型',{'anytls':'AnyTLS','hysteria2':'Hysteria2','vless':'VLESS','shadowsocks':'Shadowsocks'}.get(t,t)),('公网地址',sys.argv[3]),('监听地址',n.get('listen','-')),('监听端口',n.get('listen_port','-')),('传输类型',tr.get('type','UDP / QUIC' if t in ('hysteria2','tuic') else 'TCP')),('认证信息','已隐藏'),('用户数量',len(n.get('users') or [])),('TLS / SNI',tls.get('server_name') or ('已启用' if tls.get('enabled') else '未启用')),('REALITY','已启用' if (tls.get('reality') or {}).get('enabled') else '未启用')]:
   print('  '+k+' : '+clean(v))
+ if tr.get('type')=='ws':
+  print('  WebSocket Host : '+clean(tls.get('server_name') or '未设置'))
+  print('  WebSocket Path : '+clean(tr.get('path','/')))
  if n.get('method'): print('  加密方法 : '+clean(n['method']))
  if t in ('anytls','hysteria2') and not n.get('tag','').startswith('sb-biz-'):
   print('  注意：兼容分享链接可能跳过 TLS 证书验证。')
@@ -2548,7 +2554,7 @@ inbound_add() (
   echo '仅匹配真实业务目的域名；未匹配域名拒绝。业务专用规则优先于普通分流规则。'
  else echo '路由：继承现有全局策略'; fi
  [[ -z $sni ]] || printf 'TLS SNI：%s\n' "$sni"
- [[ $type != vless-ws ]] || printf 'WebSocket Path：%s\n' "$ws_path"
+ [[ $type != vless-ws ]] || printf 'WebSocket Host（TLS 接入域名）：%s\nWebSocket Path：%s\n' "$sni" "$ws_path"
  [[ $certsource != acme ]] || echo '注意：独立 ACME 副本需要手动绑定续期（TLS 证书菜单 15）。'
  check "$w/new" || { err '核心不支持该参数或完整配置校验失败'; exit 1; }
  msg OK '完整配置校验通过'

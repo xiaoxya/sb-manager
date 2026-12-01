@@ -88,3 +88,14 @@ echo '[PASS] WS defaults and separate TLS/domain settings'
 if ask_ws_path /ws </dev/null; then echo '[FAIL] EOF accepted'; exit 1; fi
 [[ $(printf '\n' | choose_existing '协议' vless-ws $'vless-ws\tVLESS WS\nanytls\tAnyTLS') == vless-ws ]]
 echo '[PASS] WS input normalization, retry, EOF and clean menu selection'
+node_links sb-biz-ws > "$tmp/ws-host-uri"
+python3 - "$tmp/ws-host-uri" <<'PY'
+import pathlib,sys,urllib.parse as u
+q=u.parse_qs(u.urlsplit(pathlib.Path(sys.argv[1]).read_text().strip()).query)
+assert q["host"]==q["sni"]==["proxy.example.net"]
+assert q["path"]==["/ws"]
+PY
+node_overview sb-biz-ws > "$tmp/ws-overview"
+grep -F 'WebSocket Host : proxy.example.net' "$tmp/ws-overview"
+grep -F 'WebSocket Path : /ws' "$tmp/ws-overview"
+echo '[PASS] WS endpoint Host export and overview'
