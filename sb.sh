@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.20
+VERSION=2.4.21
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -1270,6 +1270,85 @@ print("地区仅为标签别名；未验证每个站点的真实公网出口 IP�
 PYSUM
 )
 
+# Journal views use the original message for display and trusted fields for request scope.
+logs_filter(){
+ python3 -u -c '
+import json
+import re
+import sys
+from collections import OrderedDict, deque
+
+component = sys.argv[1] + ": "
+color = re.compile(r"\x1b\[[0-9;:]*m")
+header = re.compile(
+    r"^(?:[+-][0-9]{4} [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} )?"
+    r"(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)(?:\[[0-9]+\])? "
+    r"(?:\[([0-9]+) [^\]\s]+\] )?"
+)
+max_requests = 2048
+max_pending_lines = 16
+max_pending_length = 4096
+
+def follow():
+    # A deque holds earlier lines until the selected component appears.
+    # None marks a matched request whose later lines can be printed immediately.
+    requests = OrderedDict()
+    for line in sys.stdin:
+        entry = json.loads(line)
+        message = entry.get("MESSAGE")
+        if isinstance(message, list) and all(type(byte) is int for byte in message):
+            message = bytes(message).decode("utf-8", errors="replace")
+        if not isinstance(message, str):
+            continue
+
+        plain = color.sub("", message)
+        prefix = header.match(plain)
+        if prefix is None:
+            continue
+        matches = plain.startswith(component, prefix.end())
+        request_id = prefix[1]
+        invocation = entry.get("_SYSTEMD_INVOCATION_ID")
+        pid = entry.get("_PID")
+        if request_id is None or not (invocation or pid):
+            if matches:
+                print(message)
+            continue
+
+        key = (entry.get("_BOOT_ID"), invocation, pid, request_id)
+        pending = requests.pop(key, deque(maxlen=max_pending_lines))
+        if matches or pending is None:
+            if pending:
+                for earlier in pending:
+                    print(earlier)
+            print(message)
+            requests[key] = None
+        else:
+            if len(message) <= max_pending_length:
+                pending.append(message)
+            requests[key] = pending
+        if len(requests) > max_requests:
+            requests.popitem(last=False)
+
+try:
+    follow()
+except KeyboardInterrupt:
+    pass
+' "$1"
+}
+
+logs_live() (
+ trap 'exit 0' INT
+ trap 'exit 143' TERM
+ local component=${1:-}
+ if [[ -z $component ]]; then
+  journalctl -u sing-box -n 30 -f --no-pager -o cat
+ else
+  need journalctl python3 || exit 1
+  journalctl -u sing-box -n 30 -f --no-pager --all -o json \
+   --output-fields=MESSAGE,_SYSTEMD_INVOCATION_ID,_PID | logs_filter "$component"
+ fi
+)
+
 # Journal-based request monitoring, not byte accounting.
 monitor_live() (
  trap 'exit 0' INT
@@ -1474,7 +1553,7 @@ legacy_menu(){ while true; do
  ui_pause || return
  done; }
 legacy_dispatch(){ case ${1:-} in
-1|update) install_core;; 2|02|init) init_menu;; init-entry|init-hk) init_role entry;; init-landing|init-tw) init_role landing;; 28|rules) route_manage;; 3|start) systemctl start sing-box;; 4|stop) systemctl stop sing-box;; 5|restart) systemctl restart sing-box;; 6|status) systemctl status sing-box --no-pager -l;; 7|logs) journalctl -u sing-box -n 30 -f -o cat;; 8|info) info;; 9|port) change_port;; 10|change-relay) change_relay;; 11|fix-rules) fix_rules;; 12|relay) relay "${2:-}";; 13) local l; l=$(ask '日志级别' info); edit --arg l "$l" '.log.level=$l';; 14|test) reality_test;; 15) local k; k=$(jq -er '.inbounds[]|select(.tag=="vless-reality-in")|.tls.reality.private_key' "$C") && public_key "$k";; 16) tls_target;; 17) ntp;; 18|diagnose) diagnose;; 19) foreground;; 20|fix-perm) permissions;; 21|backup) backup;; 22|restore) restore;; 23|disk) disk;; 24|clean) clean;; 25) limit_logs;; 26) sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_available_congestion_control net.core.default_qdisc;; 27) local a; a=$(ask 'enable/disable' enable); case $a in enable|disable) systemctl "$a" sing-box;; esac;; 29|test-route) route_test;; 30|monitor) monitor "${2:-}";; 31) local period; period=$(ask '统计时间（1 hour/24 hours）' '1 hour'); journalctl -u sing-box --since "$period ago" -o cat --no-pager | sed -n 's/.*inbound connection to //p' | sort | uniq -c | sort -nr | head -50;; 32) local p; p=$(jq -r '.inbounds[]|select(.tag=="anytls-in")|.listen_port' "$C"); watch -n 1 "ss -tinp 'sport = :$p'";; 33) command -v nload >/dev/null || apt-get install -y nload; nload;; 34|public-address) set_public_address;; install-manager) if [[ $(readlink -f "$0") == /usr/local/bin/sb ]]; then return 0; fi; if [[ -e /usr/local/bin/sb ]]; then confirm "备份并替换旧 sb?" || return 0; cp -a /usr/local/bin/sb "/usr/local/bin/sb.bak.$(date +%s)" || return 1; fi; install -m 755 "$0" /usr/local/bin/sb;; '') menu;; *) err '未知命令';; esac; }
+1|update) install_core;; 2|02|init) init_menu;; init-entry|init-hk) init_role entry;; init-landing|init-tw) init_role landing;; 28|rules) route_manage;; 3|start) systemctl start sing-box;; 4|stop) systemctl stop sing-box;; 5|restart) systemctl restart sing-box;; 6|status) systemctl status sing-box --no-pager -l;; 7|logs) logs_live;; 8|info) info;; 9|port) change_port;; 10|change-relay) change_relay;; 11|fix-rules) fix_rules;; 12|relay) relay "${2:-}";; 13) local l; l=$(ask '日志级别' info); edit --arg l "$l" '.log.level=$l';; 14|test) reality_test;; 15) local k; k=$(jq -er '.inbounds[]|select(.tag=="vless-reality-in")|.tls.reality.private_key' "$C") && public_key "$k";; 16) tls_target;; 17) ntp;; 18|diagnose) diagnose;; 19) foreground;; 20|fix-perm) permissions;; 21|backup) backup;; 22|restore) restore;; 23|disk) disk;; 24|clean) clean;; 25) limit_logs;; 26) sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_available_congestion_control net.core.default_qdisc;; 27) local a; a=$(ask 'enable/disable' enable); case $a in enable|disable) systemctl "$a" sing-box;; esac;; 29|test-route) route_test;; 30|monitor) monitor "${2:-}";; 31) local period; period=$(ask '统计时间（1 hour/24 hours）' '1 hour'); journalctl -u sing-box --since "$period ago" -o cat --no-pager | sed -n 's/.*inbound connection to //p' | sort | uniq -c | sort -nr | head -50;; 32) local p; p=$(jq -r '.inbounds[]|select(.tag=="anytls-in")|.listen_port' "$C"); watch -n 1 "ss -tinp 'sport = :$p'";; 33) command -v nload >/dev/null || apt-get install -y nload; nload;; 34|public-address) set_public_address;; install-manager) if [[ $(readlink -f "$0") == /usr/local/bin/sb ]]; then return 0; fi; if [[ -e /usr/local/bin/sb ]]; then confirm "备份并替换旧 sb?" || return 0; cp -a /usr/local/bin/sb "/usr/local/bin/sb.bak.$(date +%s)" || return 1; fi; install -m 755 "$0" /usr/local/bin/sb;; '') menu;; *) err '未知命令';; esac; }
 # v2.2: use screen-cell width rather than byte width for Chinese menus.
 columns(){
  local width color=0; width=$(ui_width); ui_color && color=1
@@ -2072,7 +2151,7 @@ sing-box Manager v$VERSION
 服务及节点
   start | stop | restart | status
                          启动、停止、重启、查看状态
-  logs                   实时服务日志
+  logs                   实时总日志
   info                   仅查看入站信息及客户端链接
   port                   修改入站监听端口
   outbounds              出站管理菜单
@@ -3607,6 +3686,52 @@ group_menu(){
   ui_pause || return
  done
 }
+logs_node_menu(){
+ local direction=$1 label=$2 rows selected tag protocol
+ while true; do
+  ui_menu_title "选择${label}节点"
+  if ! rows=$(jq -r --arg nodes "${direction}s" '
+    (.[$nodes] // [])[]
+    | select(.tag | type == "string" and length > 0 and (test("[[:cntrl:]]") | not))
+    | select(.type | type == "string" and test("^[a-z0-9_-]+$"))
+    | [.tag, .type] | join("\t")
+   ' "$C"); then
+   err '无法读取 sing-box 配置' || :
+   ui_pause || :
+   return 0
+  fi
+  if [[ -z $rows ]]; then
+   err "没有可选的${label}节点" || :
+   ui_pause || :
+   return 0
+  fi
+  selected=$(choose_existing '请选择节点' '' "$rows") || return 0
+  while IFS=$'\t' read -r tag protocol; do
+   [[ $tag == "$selected" ]] && break
+  done <<< "$rows"
+  printf '%s日志 · %s (%s) · 按 Ctrl+C 返回\n' "$label" "$tag" "$protocol"
+  logs_live "$direction/$protocol[$tag]" || ui_pause || return 0
+ done
+}
+logs_menu(){
+ local n
+ while true; do
+  ui_menu_title '日志管理'
+  columns '◆ 流量日志|01 总日志|02 按入站节点查看|03 按出站节点查看' \
+   '◆ 日志维护|04 日志级别|05 限制日志容量'
+  columns '00 返回' ''
+  read -rp "$(ui_prompt '请选择操作：')" n || return 0
+  case $n in
+   1|01) echo '总日志 · 按 Ctrl+C 返回'; logs_live || ui_pause || return 0;;
+   2|02) logs_node_menu inbound 入站;;
+   3|03) logs_node_menu outbound 出站;;
+   4|04) dispatch 13 || :; ui_pause || return 0;;
+   5|05) dispatch 25 || :; ui_pause || return 0;;
+   0|00) return 0;;
+   *) err '无效选项' || :; ui_pause || return 0;;
+  esac
+ done
+}
 main_choice(){
  case $1 in
   01|1) group_menu '核心管理' '01 查看核心版本' '02 安装/更新核心' core-version update;;
@@ -3624,7 +3749,7 @@ main_choice(){
   13) group_menu '网络性能优化' '01 网络环境检测|02 BBR 管理' '03 网卡实时速率' env bbr 33;;
   14) monitor;;
   15) security_menu;;
-  16) group_menu '日志管理' '01 实时日志|02 日志级别' '03 限制日志容量' logs 13 25;;
+  16) logs_menu;;
   17) group_menu '系统维护' '01 时间同步|02 系统诊断|03 前台调试' '04 修复权限|05 开机启动|06 管理器语法自检|07 核心配置检查|08 分享链接兼容性测试' 17 diagnose 19 fix-perm 27 syntax-check core-check uri-test;;
   18) group_menu '备份与恢复' '01 创建备份' '02 恢复配置 JSON' backup restore;;
   19) group_menu '磁盘管理' '01 磁盘检查' '02 安全清理' disk clean;;

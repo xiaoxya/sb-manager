@@ -58,6 +58,13 @@ jobs:
       - uses: actions/checkout@v4
       - run: bash tests/traffic.sh
 
+  logs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash -n tests/logs.sh && bash tests/logs.sh
+
   node-qr:
     runs-on: ubuntu-latest
     timeout-minutes: 5
