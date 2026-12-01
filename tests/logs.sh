@@ -23,22 +23,22 @@ JSON
 
 cat > "$w/messages" <<'LOG'
 INFO[0000] sing-box started
-INFO[0000] [123 0ms] inbound/mixed[edge.[x]\A]: opening
+INFO[0000] [123 0ms] inbound/mixed[edge.[x]\A]: inbound connection to regular.example:443
 INFO [1234 0ms] inbound/mixed[edge.[x]\A-backup]: similar tag
-DEBUG [123 0ms] router: route via direct
+DEBUG [123 0ms] router: match[0] => route(edge.[x]\A)
 DEBUG [55 0ms] router: mentions inbound/mixed[edge.[x]\A]: text only
-+0800 2026-12-01 10:00:00 INFO [123 1ms] outbound/direct[edge.[x]\A]: dialing
++0800 2026-12-01 10:00:00 INFO [123 1ms] outbound/direct[edge.[x]\A]: outbound connection to regular.example:443
 ERROR [1234 1ms] connection: unrelated request
-ERROR [123 2ms] connection: failed
+ERROR [123 2ms] connection: open connection to regular.example:443 using outbound/direct[edge.[x]\A]: failed
 INFO [54 0ms] inbound/http[edge.[x]\A]: wrong protocol
 INFO outbound/direct[edge.[x]\A]: outbound without ID
 ERROR [123 0ms] connection: different service invocation
 ERROR [123 0ms] connection: different PID
 ERROR [123 0ms] connection: different boot
 WARN inbound/mixed[edge.[x]\A]: inbound without ID
-INFO [70 0ms] inbound/mixed[edge.[x]\A-backup]: before selected outbound
-DEBUG [70 0ms] router: match route
-INFO [70 1ms] outbound/direct[edge.[x]\A]: another request
+INFO [70 0ms] inbound/mixed[edge.[x]\A-backup]: inbound connection to another.example:443
+DEBUG [70 0ms] router: match[1] => route(edge.[x]\A)
+INFO [70 1ms] outbound/direct[edge.[x]\A]: outbound connection to another.example:443
 INFO [80 0ms] outbound/direct[edge.[x]\A-backup]: similar outbound tag
 INFO [77 1ms] inbound/mixed[EDGE.[x]\A]: different case
 ERROR connection: body contains [123 2ms] inbound/mixed[edge.[x]\A]: text only
@@ -83,6 +83,42 @@ logs_live 'outbound/direct[edge.[x]\A]' > "$w/outbound"
 sed -n '2p;4p;6p;8p;10p;15p;16p;17p' "$w/colored" > "$w/expected"
 diff -u "$w/expected" "$w/outbound"
 
+# An AnyTLS session ID can repeat across several destinations and even concurrent dials.
+cat > "$w/multiplex" <<'LOG'
+INFO [8311423 21.23s] inbound/anytls[anytls-in]: [anytls-user] inbound connection to www.gstatic.com:80
+INFO [8311423 21.23s] dns: cached A www.gstatic.com. 86 IN A 142.251.156.120
+INFO [8311423 21.23s] outbound/direct[direct]: outbound connection to www.gstatic.com:80
+INFO [8311423 46.95s] inbound/anytls[anytls-in]: [anytls-user] inbound connection to chatgpt.com:443
+DEBUG [8311423 46.95s] router: match[1] => route(taiwan-out)
+INFO [8311423 46.95s] outbound/anytls[taiwan-out]: outbound connection to chatgpt.com:443
+INFO [8311423 1m9s] inbound/anytls[anytls-in]: [anytls-user] inbound connection to 91.108.56.144:443
+INFO [8311423 1m9s] outbound/direct[direct]: outbound connection to 91.108.56.144:443
+INFO [8311423 1m10s] inbound/anytls[anytls-in]: [anytls-user] inbound connection to ab.chatgpt.com:443
+INFO [8311423 1m10s] inbound/anytls[anytls-in]: [anytls-user] inbound connection to direct.example:443
+DEBUG [8311423 1m10s] router: sniffed protocol: tls
+INFO [8311423 1m10s] dns: exchanged A direct.example. 17 IN A 192.0.2.1
+INFO [8311423 1m10s] dns: lookup succeed for ab.chatgpt.com: 192.0.2.2
+INFO [8311423 1m10s] outbound/anytls[taiwan-out]: outbound connection to ab.chatgpt.com:443
+INFO [8311423 1m10s] outbound/direct[direct]: outbound connection to direct.example:443
+ERROR [8311423 1m10s] connection: open connection to direct.example:443 using outbound/direct[direct]: timeout
+INFO [8311423 1m11s] inbound/anytls[anytls-in]: [first] inbound connection to shared.example:443
+INFO [8311423 1m11s] inbound/anytls[anytls-in]: [second] inbound connection to shared.example:443
+INFO [8311423 1m11s] outbound/direct[direct]: outbound connection to shared.example:443
+INFO [8311423 1m11s] outbound/anytls[taiwan-out]: outbound connection to shared.example:443
+INFO [8311423 1m12s] inbound/anytls[anytls-in]: [third] inbound connection to shared.example:443
+INFO [8311423 1m12s] outbound/anytls[taiwan-out]: outbound connection to shared.example:443
+INFO [8311423 1m13s] inbound/anytls[anytls-in]: [anytls-user] inbound packet connection to [2001:db8::8]:443
+INFO [8311423 1m13s] outbound/anytls[taiwan-out]: outbound UoT packet connection to [2001:db8::8]:443
+LOG
+jq -Rc '{MESSAGE: ., _BOOT_ID: "boot-1", _SYSTEMD_INVOCATION_ID: "invocation-1", _PID: "10"}' \
+ < "$w/multiplex" > "$w/multiplex-journal"
+logs_filter 'outbound/anytls[taiwan-out]' < "$w/multiplex-journal" > "$w/taiwan"
+sed -n '4,6p;9p;13,14p;20,24p' "$w/multiplex" > "$w/expected"
+diff -u "$w/expected" "$w/taiwan"
+logs_filter 'outbound/direct[direct]' < "$w/multiplex-journal" > "$w/direct"
+sed -n '1,3p;7,8p;10p;12p;15,16p;19p' "$w/multiplex" > "$w/expected"
+diff -u "$w/expected" "$w/direct"
+
 # Check the normal menu entry point and both maintenance dispatches without writing system files.
 edit(){ [[ $* == '--arg l warn .log.level=$l' ]] && echo 'log level applied'; }
 limit_logs(){ echo 'original capacity action'; }
@@ -100,7 +136,7 @@ C=$w/empty.json
 printf '{}\n' > "$C"
 main_choice 16 > "$w/empty-menu" 2> "$w/empty-choices" <<< $'03\n\n00'
 grep -Fq '没有可选的出站节点' "$w/empty-choices"
-echo '[PASS] total and node logs, exact matches, correlation, colors and maintenance'
+echo '[PASS] total and node logs, multiplexed outbound isolation, colors and maintenance'
 
 if [[ $(uname -s) == Linux ]]; then
  # A real terminal sends Ctrl+C to the foreground process group.

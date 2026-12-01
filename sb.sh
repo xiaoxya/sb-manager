@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.21
+VERSION=2.4.22
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -1289,10 +1289,7 @@ max_requests = 2048
 max_pending_lines = 16
 max_pending_length = 4096
 
-def follow():
-    # A deque holds earlier lines until the selected component appears.
-    # None marks a matched request whose later lines can be printed immediately.
-    requests = OrderedDict()
+def journal_messages():
     for line in sys.stdin:
         entry = json.loads(line)
         message = entry.get("MESSAGE")
@@ -1305,16 +1302,22 @@ def follow():
         prefix = header.match(plain)
         if prefix is None:
             continue
-        matches = plain.startswith(component, prefix.end())
         request_id = prefix[1]
         invocation = entry.get("_SYSTEMD_INVOCATION_ID")
         pid = entry.get("_PID")
-        if request_id is None or not (invocation or pid):
+        key = (entry.get("_BOOT_ID"), invocation, pid, request_id) if request_id and (invocation or pid) else None
+        yield key, plain[prefix.end():], message
+
+def follow_inbound():
+    # None marks a matched request whose later lines can be printed immediately.
+    requests = OrderedDict()
+    for key, body, message in journal_messages():
+        matches = body.startswith(component)
+        if key is None:
             if matches:
                 print(message)
             continue
 
-        key = (entry.get("_BOOT_ID"), invocation, pid, request_id)
         pending = requests.pop(key, deque(maxlen=max_pending_lines))
         if matches or pending is None:
             if pending:
@@ -1329,8 +1332,92 @@ def follow():
         if len(requests) > max_requests:
             requests.popitem(last=False)
 
+node_event = re.compile(r"^(inbound|outbound)/[a-z0-9_-]+\[.*?\]: (.*)$")
+connection_to = re.compile(r"^(?:\[.*?\] )?(?:inbound|outbound) ((?:UoT )?packet )?connection to (\S+)$")
+dial_error = re.compile(
+    r"^connection: (?:open (?:packet )?connection to \S+|listen packet connection) using "
+    r"(outbound/[a-z0-9_-]+\[.*?\]: )"
+)
+dns_target = re.compile(
+    r"^dns: (?:(?:cached|exchanged) \S+ |lookup (?:domain|succeed for|failed for) )([^:\s]+)"
+)
+max_pending_targets = 4
+
+def save_outbound_context(pending, body, message):
+    if len(message) > max_pending_length:
+        return
+    dns = dns_target.match(body)
+    if dns:
+        host = dns[1].rstrip(".").lower()
+        candidates = [target for target in pending if target[1].rpartition(":")[0].rstrip(".").lower() == host]
+    elif body.startswith(("router: match[", "router: sniffed ")):
+        candidates = list(pending)
+    else:
+        return
+    if len(candidates) == 1:
+        context = pending[candidates[0]]
+        if isinstance(context, deque):
+            context.append(message)
+
+def finish_outbound(pending, target, details, matches):
+    if target is None:
+        if details == "outbound packet connection":
+            # The destination is absent from this UDP log, so its context cannot be resolved.
+            for packet_target in [target for target in pending if target[0]]:
+                del pending[packet_target]
+        return
+    context = pending.pop(target, None)
+    if isinstance(context, int) and context > 1:
+        pending[target] = context - 1
+    elif isinstance(context, deque) and matches:
+        for earlier in context:
+            print(earlier)
+
+def follow_outbound():
+    # Multiplexed connections can share an ID. Confirm each outbound dial separately.
+    requests = OrderedDict()
+    for key, body, message in journal_messages():
+        pending = requests.get(key)
+        matches = body.startswith(component)
+        node = node_event.match(body)
+        if node is None:
+            failure = dial_error.match(body)
+            if failure and failure[1] == component:
+                print(message)
+            elif pending:
+                save_outbound_context(pending, body, message)
+        else:
+            direction, details = node.groups()
+            connection = connection_to.match(details)
+            target = (bool(connection[1]), connection[2]) if connection else None
+            if direction == "outbound":
+                if pending:
+                    finish_outbound(pending, target, details, matches)
+                    if not pending:
+                        del requests[key]
+                if matches:
+                    print(message)
+            elif key is not None and target is not None:
+                pending = requests.setdefault(key, {})
+                existing = pending.get(target)
+                if existing is None:
+                    if len(pending) == max_pending_targets:
+                        pending.clear()
+                    pending[target] = deque(maxlen=max_pending_lines)
+                    if len(message) <= max_pending_length:
+                        pending[target].append(message)
+                else:
+                    # Concurrent dials to the same destination have no unique context.
+                    pending[target] = existing + 1 if isinstance(existing, int) else 2
+                requests.move_to_end(key)
+                if len(requests) > max_requests:
+                    requests.popitem(last=False)
+
 try:
-    follow()
+    if component.startswith("outbound/"):
+        follow_outbound()
+    else:
+        follow_inbound()
 except KeyboardInterrupt:
     pass
 ' "$1"
