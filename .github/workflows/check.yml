@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: bash -n sb.sh && bash -n tests/core-smoke.sh
+      - run: bash -n sb.sh && bash -n tests/core-smoke.sh && bash -n tests/traffic.sh
   uri:
     runs-on: ubuntu-latest
     steps:
@@ -51,6 +51,12 @@ jobs:
         run: bash tests/core-smoke.sh
       - name: Local TCP and UDP interoperability
         run: python3 tests/loopback.py
+
+  traffic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash tests/traffic.sh
 
   node-qr:
     runs-on: ubuntu-latest

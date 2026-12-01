@@ -2,7 +2,7 @@
 # 通用 sing-box 管理工具，面向 Debian/Ubuntu systemd, sing-box 1.14.x
 set -uo pipefail
 umask 077
-VERSION=2.4.16
+VERSION=2.4.17
 C=/etc/sing-box/config.json
 D=/var/lib/sing-box
 B=/root/sb-backups
@@ -1324,6 +1324,53 @@ monitor_resources() (
  need watch free ps || exit 1
  watch -n 2 -- 'uptime; free -h; df -h /; ps -C sing-box,cloudflared,fail2ban-server -o pid,%cpu,%mem,rss,etime,comm'
 )
+# Default route interface, not a sum of virtual and physical interfaces.
+traffic_iface(){
+ local iface
+ iface=$(ip -4 route show default 2>/dev/null | awk 'NR==1{for(i=1;i<NF;i++)if($i=="dev"){print $(i+1);exit}}')
+ if [[ -z $iface ]]; then iface=$(ip -6 route show default 2>/dev/null | awk 'NR==1{for(i=1;i<NF;i++)if($i=="dev"){print $(i+1);exit}}'); fi
+ [[ -n $iface && $iface != lo && -d /sys/class/net/$iface ]] || return 1
+ printf '%s\n' "$iface"
+}
+traffic_month_bytes(){
+ local year=$1 month=$2 iface=$3
+ jq -er --arg i "$iface" --argjson y "$year" --argjson m "$month" '
+ select((.vnstatversion|split(".")[0]|tonumber)>=2) |
+ [.interfaces[]?|select(.name==$i)|.traffic.month[]?|select(.date.year==$y and .date.month==$m)|select((.rx|type)=="number" and (.tx|type)=="number" and .rx>=0 and .tx>=0)|.rx+.tx] |
+ select(length==1)|.[0]'
+}
+traffic_format(){
+ LC_ALL=C awk -v b="$1" 'BEGIN{split("B KiB MiB GiB TiB PiB",u," ");i=1;while(b>=1024&&i<6){b/=1024;i++}if(i==1)printf "%.0f %s",b,u[i];else printf "%.1f %s",b,u[i]}'
+}
+traffic_month_status(){
+ local iface data total year month
+ command -v vnstat >/dev/null || { printf '未启用'; return 0; }
+ iface=$(traffic_iface) || { printf '无网卡'; return 0; }
+ systemctl is-active --quiet vnstat.service 2>/dev/null || { printf '未运行'; return 0; }
+ year=$(date +%Y); month=$(date +%-m)
+ data=$(timeout 2 vnstat -i "$iface" --json m 2>/dev/null) || { printf '暂无数据'; return 0; }
+ total=$(traffic_month_bytes "$year" "$month" "$iface" <<< "$data" 2>/dev/null) || { printf '暂无数据'; return 0; }
+ traffic_format "$total"
+}
+traffic_setup(){
+ local iface
+ iface=$(traffic_iface) || { err '未识别默认出口网卡'; return 1; }
+ confirm "安装并启用 vnStat 持久化流量统计（网卡 $iface）？" || return 0
+ command -v vnstat >/dev/null || { apt-get update && apt-get install -y --no-install-recommends vnstat; } || return 1
+ # Keep existing databases; add only if the interface is absent.
+ if ! vnstat -i "$iface" --json 2>/dev/null | jq -e --arg i "$iface" 'any(.interfaces[]?;.name==$i)' >/dev/null; then
+  vnstat --add -i "$iface" || return 1
+ fi
+ systemctl enable --now vnstat.service || return 1
+ msg OK "已启用 vnStat（$iface）；首次统计需要等待采样，不补算安装前流量。"
+}
+traffic_report(){
+ local iface
+ command -v vnstat >/dev/null || { err '请先选择 18 启用月流量统计'; return 1; }
+ iface=$(traffic_iface) || { err '未识别默认出口网卡'; return 1; }
+ printf '默认出口网卡：%s（收发总量，含非代理流量）\n' "$iface"
+ vnstat -i "$iface" -m
+}
 monitor_tools(){
  confirm '安装辅助监控工具 iproute2 procps nload htop（不修改代理配置）?' || return 0
  apt-get install -y iproute2 procps nload htop
@@ -1335,14 +1382,14 @@ monitor(){
   ui_menu_title '流量与连接监控'
   printf '服务：%s | 时间：%s\n' "$(systemctl is-active sing-box.service 2>/dev/null || :)" "$(date '+%F %T')"
   if [[ -s $C ]]; then jq -r '"入站："+([.inbounds[]?|"\(.type)[\(.tag)]:\(.listen_port//"-")"]|join(" / "))' "$C" 2>/dev/null || :; fi
-  columns '◆ 实时请求日志|01 全部代理日志|02 AnyTLS 流量|03 Hysteria2 流量|04 REALITY 流量|05 Argo 隧道流量|06 AI 流量|07 Crypto / Web3 流量|08 TikTok 流量' '◆ 连接与统计|09 最近1小时域名统计|10 最近24小时域名统计|11 自定义时间统计|12 AnyTLS TCP 连接|13 全部 TCP 连接|14 网卡实时速率|15 系统资源监控|16 安装辅助监控工具|17 按入站标签监控'
+  columns '◆ 实时请求日志|01 全部代理日志|02 AnyTLS 流量|03 Hysteria2 流量|04 REALITY 流量|05 Argo 隧道流量|06 AI 流量|07 Crypto / Web3 流量|08 TikTok 流量' '◆ 连接与统计|09 最近1小时域名统计|10 最近24小时域名统计|11 自定义时间统计|12 AnyTLS TCP 连接|13 全部 TCP 连接|14 网卡实时速率|15 系统资源监控|16 安装辅助监控工具|17 按入站标签监控|18 启用月流量统计|19 查看月流量详情'
   ui_separator
   columns '00 返回' ''
   read -rp "$(ui_prompt '请选择操作：')" n || return
   case $n in
    1|01) monitor_live all;; 2|02) monitor_live anytls;; 3|03) monitor_live hysteria2;; 4|04) monitor_live reality;; 5|05) monitor_live argo;; 6|06) monitor_live ai;; 7|07) monitor_live crypto;; 8|08) monitor_live tiktok;;
    9|09) monitor_domains 60;; 10) monitor_domains 1440;; 11) mins=$(ask '统计分钟数（1–10080）' 60) && monitor_domains "$mins";;
-   12) monitor_tcp anytls;; 13) monitor_tcp all;; 14) monitor_speed;; 15) monitor_resources;; 16) monitor_tools;; 17) monitor_tag;; 0|00) return;; *) err '无效选项';;
+   12) monitor_tcp anytls;; 13) monitor_tcp all;; 14) monitor_speed;; 15) monitor_resources;; 16) monitor_tools;; 17) monitor_tag;; 18) traffic_setup;; 19) traffic_report;; 0|00) return;; *) err '无效选项';;
   esac
   read -rp "$(ui_prompt '回车继续...')" _ || return
  done
@@ -3471,7 +3518,7 @@ manager_status(){
    sec='运行中'; banned=$(awk '/Currently banned:/{print $NF}' <<< "$raw"); banned=${banned:-未知}
   elif [[ -s $SEC_STATE ]]; then sec='未运行/未知'; fi
  fi
- columns "◆ 系统环境|主机：$host / $os|架构：$(env_arch) / $(virt)|内存：${mem:-未知} / 磁盘：${disk:-未知}" "◆ 代理服务|$st / $core / 自启：$boot|$count / $final|分流：$mode"
+ columns "◆ 系统环境|主机：$host / $os|架构：$(env_arch) / $(virt)|内存：${mem:-未知} / 磁盘：${disk:-未知} / 月流量：$(traffic_month_status)" "◆ 代理服务|$st / $core / 自启：$boot|$count / $final|分流：$mode"
  columns "◆ 网络状态|连接地址：$addr|DNS：$dns / $strategy|$cc + $q / IPv6：$ip6 / 拦截：$block" "◆ 扩展服务|Argo：$argo / $proto / IP:$edge / $live 条|证书：$cert / 续期：$timer|防护：$sec / 封禁：$banned"
  if [[ -s $SEC_STATE ]] && command -v jq >/dev/null; then
   ports=$(sec_ports 2>/dev/null || :); saved=$(jq -r '.ports//empty' "$SEC_STATE" 2>/dev/null)
